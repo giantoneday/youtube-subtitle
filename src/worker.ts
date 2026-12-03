@@ -1,16 +1,17 @@
 import { sampleId, splitArticle, videoId, type ArticleEvent } from './shared.ts';
 import { previewArticle, sample } from './server/demo.ts';
-import { articleDeltas, type GeminiEnv } from './server/gemini.ts';
+import { articleDeltas } from './server/gemini.ts';
 import { ArticleRun } from './server/run.ts';
-import { getTranscript } from './server/subtitles.ts';
+import { getTranscript, type TranscriptEnv } from './server/subtitles.ts';
+import { fetchYoutubeViaWebshare } from './server/webshare.ts';
 
 export { ArticleRun };
 
-type Env = GeminiEnv & {
+type Env = TranscriptEnv & {
+  WEBSHARE_PROXY_URL?: string;
   RUNS: DurableObjectNamespace<ArticleRun>;
   GENERATION_LIMIT: RateLimit;
   SUMMARY_LIMIT: RateLimit;
-  SUPADATA_API_KEY?: string;
 };
 
 const maxRequestBytes = 16_384;
@@ -54,7 +55,11 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
       void (async () => {
         try {
           send({ type: 'status', message: preview ? '正在打开示例' : '正在读取视频字幕' });
-          const source = preview ? { ...sample, source: 'preview' as const } : await getTranscript(id, env.SUPADATA_API_KEY, signal);
+          const proxyUrl = env.WEBSHARE_PROXY_URL;
+          const source = preview ? { ...sample, source: 'preview' as const } : await getTranscript(id, env, signal, {
+            proxy: proxyUrl ? (url, deadline) => fetchYoutubeViaWebshare(url, proxyUrl, deadline) : undefined,
+            status: message => send({ type: 'status', message }),
+          });
           const { transcript, ...video } = source;
           if (transcript.length > 350_000) throw new Error('字幕超出 35 万字符，请选择较短的视频。');
           send({ type: 'source', video });

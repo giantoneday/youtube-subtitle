@@ -206,7 +206,8 @@ async function generate(isPreview: boolean) {
         case 'source':
           source.textContent = event.video.source === 'preview' ? '示例预览'
             : event.video.source === 'sample' ? '内置示例素材'
-              : ['视频字幕', event.video.language].filter(Boolean).join(' · ');
+              : event.video.source === 'gemini' ? 'Gemini 语音转录'
+              : [event.video.source === 'webshare' ? '原字幕（Webshare）' : '视频字幕', event.video.language].filter(Boolean).join(' · ');
           watch.href = `https://www.youtube.com/watch?v=${event.video.id}`;
           watch.title = event.video.title;
           break;

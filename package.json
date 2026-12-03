@@ -14,6 +14,7 @@
     "deploy": "wrangler deploy"
   },
   "dependencies": {
+    "@reclaimprotocol/tls": "0.1.5",
     "dompurify": "^3.5.1",
     "marked": "^18.4.0"
   },

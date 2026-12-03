@@ -11,7 +11,7 @@ export type Summary = Record<(typeof summaryFields)[number][0], string>;
 export type Video = {
   id: string;
   title: string;
-  source: 'youtube' | 'supadata' | 'sample' | 'preview';
+  source: 'youtube' | 'webshare' | 'supadata' | 'gemini' | 'sample' | 'preview';
   language?: string;
 };
 
