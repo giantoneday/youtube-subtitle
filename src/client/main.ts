@@ -1,6 +1,6 @@
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
-import { formatCaptionExport, maxCaptionFileBytes, sampleUrl, splitArticle, summaryFields, textLines, videoId, type ArticleEvent, type Summary, type Video } from '../shared.ts';
+import { formatArticleExport, formatCaptionExport, maxCaptionFileBytes, sampleUrl, splitArticle, summaryFields, textLines, videoId, type ArticleEvent, type Summary, type Video } from '../shared.ts';
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
@@ -20,6 +20,7 @@ const error = element('error');
 const resultError = element('result-error');
 const result = element('result');
 const articleResult = element('article-result');
+const articleDownload = document.querySelector<HTMLAnchorElement>('#article-download');
 const captionPanel = element('caption-panel');
 const captionText = element('caption-text');
 const captionCount = element('caption-count');
@@ -38,6 +39,7 @@ type SectionView = {
   link: HTMLAnchorElement;
   body: HTMLElement;
   markdown?: string;
+  summary?: Summary;
   button: HTMLButtonElement;
 };
 
@@ -100,12 +102,12 @@ function addSection(id: string): SectionView {
   const item = document.createElement('li');
   item.append(link);
   tocList.append(item);
-  let loaded = false;
+  const view: SectionView = { heading, link, button, body };
 
   button.addEventListener('click', async () => {
     summary.hidden = !summary.hidden;
     button.setAttribute('aria-expanded', String(!summary.hidden));
-    if (summary.hidden || loaded || !runId) return;
+    if (summary.hidden || view.summary || !runId) return;
 
     const current = revision;
     button.disabled = true;
@@ -128,7 +130,8 @@ function addSection(id: string): SectionView {
         list.append(row);
       }
       summary.replaceChildren(list);
-      loaded = true;
+      view.summary = values;
+      updateArticleDownload();
     } catch (failure) {
       if (current !== revision) return;
       summary.hidden = true;
@@ -143,11 +146,11 @@ function addSection(id: string): SectionView {
       if (current === revision) {
         button.disabled = false;
         summary.removeAttribute('aria-busy');
-        if (loaded) section.querySelector('.section-error')?.remove();
+        if (view.summary) section.querySelector('.section-error')?.remove();
       }
     }
   });
-  return { heading, link, button, body };
+  return view;
 }
 
 function paint() {
@@ -186,6 +189,20 @@ function showResult() {
   result.scrollIntoView({ block: 'start', behavior: 'instant' });
 }
 
+function clearDownload(link: HTMLAnchorElement) {
+  if (!link.hasAttribute('href')) return;
+  URL.revokeObjectURL(link.href);
+  link.removeAttribute('href');
+}
+
+function updateArticleDownload() {
+  if (!articleDownload || !runId) return;
+  clearDownload(articleDownload);
+  const markdown = formatArticleExport(article, sectionViews.map(view => view.summary));
+  articleDownload.href = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
+  articleDownload.hidden = false;
+}
+
 function showCaptions(video: Video, transcript: string) {
   const lines = transcript.split('\n').filter(line => line.trim());
   const lastTime = /^\[([\d:]+)\]/.exec(lines.at(-1) ?? '')?.[1];
@@ -221,9 +238,10 @@ async function generate(isPreview: boolean) {
   articleResult.hidden = true;
   captionPanel.hidden = true;
   captionText.textContent = '';
-  if (captionDownload.hasAttribute('href')) {
-    URL.revokeObjectURL(captionDownload.href);
-    captionDownload.removeAttribute('href');
+  clearDownload(captionDownload);
+  if (articleDownload) {
+    clearDownload(articleDownload);
+    articleDownload.hidden = true;
   }
   error.hidden = true;
   resultError.hidden = true;
@@ -263,6 +281,7 @@ async function generate(isPreview: boolean) {
                 : event.video.source === 'supadata' ? '原字幕（Supadata）' : '视频字幕', event.video.language].filter(Boolean).join(' · ');
           watch.href = `https://www.youtube.com/watch?v=${event.video.id}`;
           watch.title = event.video.title;
+          if (articleDownload) articleDownload.download = `youtube-${event.video.id}-article.md`;
           break;
         case 'captions':
           if (video) showCaptions(video, event.transcript);
@@ -280,6 +299,7 @@ async function generate(isPreview: boolean) {
           status.textContent = `${isPreview ? '示例已就绪' : '生成完成'} · ${event.sectionCount} 个章节`;
           cancelAnimationFrame(frame);
           paint();
+          updateArticleDownload();
           return;
         case 'error':
           if (event.code === 'CAPTIONS_UNAVAILABLE') captionImport.open = true;

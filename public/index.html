@@ -60,12 +60,12 @@
       </div>
     </section>
     <section id="result" aria-label="生成结果" hidden>
-      <div class="result-meta"><span id="source"></span><div class="result-controls"><button class="secondary" id="result-cancel" type="button" hidden>停止生成</button><a id="watch" target="_blank" rel="noopener noreferrer">打开原视频</a></div></div>
+      <div class="result-meta"><span id="source"></span><div class="result-controls"><button class="secondary" id="result-cancel" type="button" hidden>停止生成</button><a class="secondary export-link" id="article-download" download hidden title="下载 Markdown，包含所有章节和已生成的 5W1H">下载全部章节</a><a id="watch" target="_blank" rel="noopener noreferrer">打开原视频</a></div></div>
       <p class="error" id="result-error" hidden></p>
       <section class="caption-panel" id="caption-panel" aria-labelledby="caption-heading" hidden>
         <div class="caption-panel-header">
           <div><h2 id="caption-heading">原字幕全文</h2><p id="caption-count"></p></div>
-          <a class="secondary caption-download" id="caption-download" download>下载字幕 TXT</a>
+          <a class="secondary export-link" id="caption-download" download>下载字幕 TXT</a>
         </div>
         <pre id="caption-text" tabindex="0" role="region" aria-label="可滚动的原字幕全文"></pre>
       </section>

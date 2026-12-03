@@ -80,6 +80,26 @@ export function splitArticle(markdown: string) {
   return { title, intro: intro.trim(), sections };
 }
 
+export function formatArticleExport(markdown: string, summaries: readonly (Summary | undefined)[]) {
+  if (!summaries.some(Boolean)) return markdown.trimEnd() + '\n';
+  const { title, intro, sections } = splitArticle(markdown);
+  const blocks = [`# ${title}`];
+  if (intro) blocks.push(intro);
+  for (const [index, section] of sections.entries()) {
+    blocks.push(`## ${section.title}`);
+    const summary = summaries[index];
+    if (summary) {
+      const items = summaryFields.map(([key, label, translation]) => {
+        const value = summary[key].replace(/\s+/g, ' ').replace(/[\\`*_\[\]<>]/g, '\\$&');
+        return `- **${label} · ${translation}**：${value}`;
+      });
+      blocks.push('#### 5W1H\n\n' + items.join('\n'));
+    }
+    blocks.push(section.body.replace(/^\n+|\n+$/g, ''));
+  }
+  return blocks.join('\n\n') + '\n';
+}
+
 export async function* textLines(stream: ReadableStream<Uint8Array>) {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
