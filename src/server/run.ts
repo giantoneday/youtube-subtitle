@@ -1,4 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
+import { retryable } from 'cloudflare:durable-objects';
 import { splitArticle, type Summary, type Video } from '../shared.ts';
 import { previewSummaries } from './demo.ts';
 import { summarize, type GeminiEnv } from './gemini.ts';
@@ -13,6 +14,7 @@ export class ArticleRun extends DurableObject<GeminiEnv> {
   async save(context: Context) {
     const expiresAt = Date.now() + runLifetime;
     await this.ctx.storage.transaction(async storage => {
+      if (await storage.get('context')) return;
       await storage.put('context', { ...context, expiresAt });
       await storage.setAlarm(expiresAt);
     });
@@ -50,3 +52,5 @@ export class ArticleRun extends DurableObject<GeminiEnv> {
     await this.ctx.storage.deleteAll();
   }
 }
+
+retryable(ArticleRun.prototype.save);

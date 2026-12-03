@@ -29,6 +29,23 @@ npx wrangler secret put GEMINI_API_KEY
 
 直连收到 YouTube 真人验证、验证页跳转、HTTP 429，或 YouTube 已列出字幕轨但下载时返回空内容时，Worker 会通过 Webshare 重试一次。Worker 连接到 Webshare 后建立 HTTPS 隧道，仅用于读取 YouTube 视频页和原字幕轨。页面在取到字幕时显示「原字幕（Webshare）」。如果代理出口也取不到原字幕，应用继续使用后续来源。
 
+## 导入原字幕
+
+自动读取失败后，可以在 YouTube 视频页打开「显示转录内容」，用支持导出 YouTube 转录的浏览器工具保留视频 ID、语言和时间戳。点击应用里的「导入 YouTube 原字幕」，选择导出的 TXT，再点击「生成文章」。Worker 会拒绝视频 ID 不同或没有有效字幕行的文件。页面会明确标注导入来源。
+
+TXT 格式示例
+
+```text
+YouTube transcript
+Video ID: AAAAAAAAAAA
+Language: en
+Captions: auto-generated
+
+[0:05] Example caption.
+```
+
+自动抓取只接受 YouTube 原字幕或 Supadata 的 `native` 结果。自动来源都取不到时，返回 `CAPTIONS_UNAVAILABLE` 并打开导入选项。题目示例文章可单独预览。
+
 ## 整体架构
 
 网页和 API 由同一个 Cloudflare Worker 部署提供。静态资源负责页面展示和交互，Worker API 编排字幕获取、Gemini 请求和流式响应。每次成功生成对应一个 SQLite Durable Object，用于保存正文、字幕和章节总结。
@@ -59,7 +76,6 @@ flowchart LR
     Captions -.->|特定失败时重试| Webshare
     Webshare -->|HTTPS 隧道| YouTube
     Captions -.->|可选原字幕回退| Supadata
-    Captions -.->|语音转录回退| Gemini
     API -->|生成正文| Gemini
     API -->|保存生成结果或读取章节总结| Run
     Run -->|缓存未命中时生成 5W1H| Gemini
@@ -70,7 +86,7 @@ flowchart LR
 | [页面](public/index.html)和[客户端](src/client/main.ts) | 提交表单，读取增量并更新页面，按需打开章节总结 |
 | [Worker 入口](src/worker.ts) | 路由、输入校验、按 IP 限流、将模型增量转成 NDJSON |
 | [字幕模块](src/server/subtitles.ts)和 [Webshare](src/server/webshare.ts) | 选字幕轨、清洗 JSON3、执行代理与其他来源回退 |
-| [Gemini 客户端](src/server/gemini.ts) | 视频语音转录、文章流式生成、结构化总结 |
+| [Gemini 客户端](src/server/gemini.ts) | 基于原字幕流式生成结构化章节，校验引文，生成结构化总结 |
 | [ArticleRun](src/server/run.ts)和[共享解析](src/shared.ts) | 以 `runId` 保存一次生成的上下文，使用统一的章节编号并缓存总结 |
 
 ## 点击「生成文章」后的流程
@@ -88,16 +104,16 @@ sequenceDiagram
 
     User->>UI: 点击「生成文章」
     UI->>UI: 表单 submit，校验链接
-    UI->>API: POST /api/articles，发送 url 和 instructions
+    UI->>API: POST /api/articles，发送链接、生成要求和可选字幕文件
     API->>API: 校验请求、确认密钥、检查限流
     API-->>UI: 打开 NDJSON 流，发送 status
-    API->>CC: 按视频 ID 获取字幕或转录
+    API->>CC: 按视频 ID 获取原字幕或校验导入文件
     CC-->>API: 字幕文本与来源
     API-->>UI: 发送 source 和 status
     API->>AI: streamGenerateContent，提交字幕与生成要求
     loop 每批正文增量
-        AI-->>API: SSE 文本片段
-        API-->>UI: NDJSON text 事件
+        AI-->>API: SSE JSON 增量
+        API-->>UI: 校验完整字段或章节后发送 NDJSON text
         UI->>UI: 累加 Markdown，按帧更新文章与目录
     end
     API->>API: 校验完整文章的标题与章节
@@ -142,20 +158,14 @@ flowchart TD
     SupaOK -->|是| Supa["尝试 Supadata 原字幕"]
     Supa --> HasSupa{"取得字幕？"}
     HasSupa -->|是| Ready
-    HasSupa -->|否| SampleOK{"是否为题目示例视频？"}
-    SupaOK -->|否| SampleOK
-    SampleOK -->|是| Sample["使用内置示例整理稿"]
-    Sample --> Ready
-    SampleOK -->|否| Voice["由 Gemini 转录视频口语"]
-    Voice --> HasWords{"得到有效转录？"}
-    HasWords -->|是| Ready
-    HasWords -->|否| Error["向页面发送错误"]
+    HasSupa -->|否| Error["提示导入该视频的原字幕 TXT"]
+    SupaOK -->|否| Error
 ```
 
 ## 实现
 
-- **字幕清洗**。Worker 只请求固定的 YouTube 域名，并从播放器数据读取字幕轨，优先人工字幕，再优先中文、英文。JSON3 轨道会合并字幕片段并清除空行与相邻重复行。Gemini 备用转录受公开视频支持范围、模型和用量限制。
-- **文章流式生成**。Worker 用 Gemini 的 `streamGenerateContent` 读取 SSE，将正文增量转换为 NDJSON 发给浏览器。浏览器逐帧更新标题、目录和 Markdown 正文，使用允许列表净化后的 HTML 渲染。网络中断时保留已经展示的正文，生成完成后开放章节总结。
+- **字幕清洗**。Worker 从 YouTube 播放器数据读取同一视频的字幕轨，优先人工字幕，再优先中文、英文。JSON3 轨道会合并字幕片段并清除空行与相邻重复行。
+- **文章流式生成**。Worker 使用 Gemini 的 `streamGenerateContent` 接收结构化 SSE，逐节校验字段和字幕行号，再把原字幕片段与正文一并转成 NDJSON。浏览器逐帧更新标题、目录和 Markdown 正文，使用允许列表净化后的 HTML 渲染。网络中断时保留已经展示的正文，生成完成后开放章节总结。
 - **生成要求**。用户可指定任务重心、文体、受众及限制，例如「面向儿童，逐节提供中英双语」。默认以简体中文输出，中英双语共用一套章节。要求与字幕分别放进模型的输入数据，系统指令约束章节结构和事实来源。表单上限为 1000 字符。
 - **章节 5W1H**。生成成功后，Worker 用随机生成编号将完整字幕、文章和来源写入 SQLite Durable Object，保留 24 小时。前端请求 `POST /api/runs/{runId}/sections/{sectionId}/summary`，无需请求体。服务端用同一套章节解析规则定位正文，结合整篇文章和完整字幕生成六字段 JSON，按章节校验和缓存。相同章节并发请求共享一次生成。
 - **工程取舍**。单个 Worker 托管静态页面和 API，使用原生 HTTP 流减少中间依赖。公开接口有长度和按 IP 的频率限制，密钥存放在 Worker secrets。字幕超出 35 万字符时提示选择较短视频，以保留章节总结所需的完整上下文。
@@ -168,4 +178,10 @@ npm test
 npm run deploy -- --dry-run
 ```
 
-测试覆盖视频链接、字幕清洗和回退、跨分块的文本流、文章章节解析及 Gemini 六字段响应。可在页面点「预览文章」，等文章完成后展开任意章节的 5W1H，验证前端、Worker 和服务端上下文存储。
+测试覆盖视频链接、字幕回退、导入 ID 不匹配、字幕缺失、无效引文、跨分块文本流和 Gemini 六字段响应。在线上验证真实生成时，应同时检查字幕来源、`done` 事件、每节原字幕片段和 5W1H。Worker 日志记录请求 ID、阶段、来源和耗时，可用响应头 `X-Request-ID` 关联。
+
+使用已导出的真实字幕文件做线上验收时，可以运行以下命令。脚本会实际调用 Gemini，并校验导入来源、双语章节、字幕引用、5W1H 缓存和输入错误。
+
+```sh
+npm run test:live -- https://your-worker.workers.dev video1.txt video2.txt video3.txt
+```

@@ -1,6 +1,8 @@
 export const sampleId = 'xRh2sVcNXQ8';
 export const sampleUrl = `https://www.youtube.com/watch?v=${sampleId}`;
 export const sampleTitle = 'Marc Andreessen 的 2026 年展望';
+export const maxCaptionCharacters = 350_000;
+export const maxCaptionFileBytes = 1_420_000;
 
 export const summaryFields = [
   ['who', 'Who', '人物'], ['what', 'What', '事件'], ['when', 'When', '时间'],
@@ -11,7 +13,7 @@ export type Summary = Record<(typeof summaryFields)[number][0], string>;
 export type Video = {
   id: string;
   title: string;
-  source: 'youtube' | 'webshare' | 'supadata' | 'gemini' | 'sample' | 'preview';
+  source: 'youtube' | 'webshare' | 'supadata' | 'imported' | 'sample' | 'preview';
   language?: string;
 };
 
@@ -20,7 +22,7 @@ export type ArticleEvent =
   | { type: 'source'; video: Video }
   | { type: 'text'; delta: string }
   | { type: 'done'; runId: string; sectionCount: number }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string; code?: 'CAPTIONS_UNAVAILABLE' };
 
 export function videoId(input: string): string | null {
   try {

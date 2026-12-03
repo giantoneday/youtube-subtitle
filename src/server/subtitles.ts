@@ -1,12 +1,11 @@
-import { sampleId, type Video } from '../shared.ts';
-import { sample } from './demo.ts';
-import { transcribeVideo, type GeminiEnv } from './gemini.ts';
+import type { Video } from '../shared.ts';
 
 export type Transcript = Video & { transcript: string };
-export type TranscriptEnv = GeminiEnv & { SUPADATA_API_KEY?: string };
+export type TranscriptEnv = { SUPADATA_API_KEY?: string };
+export class CaptionsUnavailable extends Error {}
 type Track = { baseUrl: string; languageCode: string; kind?: string };
 type Player = {
-  videoDetails?: { title?: string };
+  videoDetails?: { videoId?: string; title?: string };
   playabilityStatus?: { status?: string; reason?: string };
   captions?: { playerCaptionsTracklistRenderer?: { captionTracks?: Track[] } };
 };
@@ -60,6 +59,9 @@ async function youtube(id: string, source: 'youtube' | 'webshare', request: Yout
   if (!response.ok && response.status !== 403 && response.status !== 503) return { detail: `watch HTTP ${response.status}` };
   const html = await response.text();
   const player = playerResponse(html);
+  if (player?.videoDetails?.videoId && player.videoDetails.videoId !== id) {
+    return { detail: 'watch response video ID mismatch' };
+  }
   const reason = player?.playabilityStatus?.reason ?? '';
   const challenged = /confirm you.{0,12}(?:human|not a bot)|unusual traffic|captcha/i.test(reason)
     || (!player && isVerificationPage(html));
@@ -68,8 +70,10 @@ async function youtube(id: string, source: 'youtube' | 'webshare', request: Yout
   const rank = (track: Track) => (track.kind === 'asr' ? 4 : 0) + (/^zh\b/.test(track.languageCode) ? 0 : /^en\b/.test(track.languageCode) ? 1 : 2);
   let emptyTrack = false;
   for (const track of [...tracks].sort((a, b) => rank(a) - rank(b)).slice(0, 3)) {
-    const url = new URL(track.baseUrl);
+    let url: URL;
+    try { url = new URL(track.baseUrl); } catch { continue; }
     if (url.origin !== 'https://www.youtube.com' || url.pathname !== '/api/timedtext' || url.username || url.password) continue;
+    if (url.searchParams.has('v') && url.searchParams.get('v') !== id) continue;
     url.searchParams.set('fmt', 'json3');
     const captions = await request(url, signal);
     if (isChallenge(captions)) return { challenged: true };
@@ -98,7 +102,8 @@ async function supadata(id: string, key: string, signal: AbortSignal): Promise<T
     headers: { 'x-api-key': key }, signal, redirect: 'manual',
   });
   if (response.status !== 200) return;
-  const data = await response.json<{ content?: string; lang?: string }>();
+  const data = await response.json<{ content?: string; lang?: string; videoId?: string }>();
+  if (data.videoId && data.videoId !== id) return;
   const transcript = typeof data.content === 'string' ? data.content.trim() : '';
   if (!transcript) return;
   return { id, title: 'YouTube 视频', source: 'supadata', language: data.lang, transcript };
@@ -134,17 +139,5 @@ export async function getTranscript(
     signal.throwIfAborted();
     if (fallback) return fallback;
   }
-  if (id === sampleId) return sample;
-  if (env.GEMINI_API_KEY) {
-    options.status?.('暂无法读取原字幕，正在转录视频语音');
-    const deadline = AbortSignal.timeout(50_000);
-    const transcript = await transcribeVideo(env, id, AbortSignal.any([signal, deadline])).catch(error => {
-      if (deadline.aborted && !signal.aborted) throw new Error('视频语音转录超时，请稍后重试或选择较短的视频。');
-      throw error;
-    });
-    signal.throwIfAborted();
-    if (transcript) return { id, title: 'YouTube 视频', source: 'gemini', transcript };
-    throw new Error('暂时无法读取原字幕，视频中也没有检测到可辨认的口语。');
-  }
-  throw new Error('暂时无法取得这段视频的字幕。请确认视频公开，或试用内置示例。');
+  throw new CaptionsUnavailable('暂时无法取得这支视频的 YouTube 原字幕。可以导入该视频的转录 TXT 后继续。');
 }

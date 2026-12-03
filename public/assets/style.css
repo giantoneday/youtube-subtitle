@@ -61,6 +61,11 @@ input::placeholder, textarea::placeholder { color: #6c6a7e; }
 .label-row label span { font-size: .82rem; margin-left: 6px; font-weight: 400; color: var(--dim); }
 #count { font-size: .78rem; color: var(--dim); font-variant-numeric: tabular-nums; }
 textarea { padding: 12px 14px; resize: vertical; min-height: 84px; line-height: 1.55; }
+.caption-import { margin-top: 16px; color: var(--dim); font-size: .88rem; }
+.caption-import summary { color: var(--accent); cursor: pointer; width: fit-content; }
+.caption-import label { margin: 12px 0 6px; color: #181925; }
+.caption-import input { max-width: 100%; }
+.caption-import p { margin: 7px 0 0; }
 .form-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 19px; }
 .primary, .secondary, .text-button, .summary-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 1px solid transparent; border-radius: 9px; font-size: .9rem; line-height: 1.25; font-weight: 700; }
 .primary { min-height: 44px; background: var(--accent); padding: 10px 19px; color: white; }

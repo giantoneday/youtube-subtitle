@@ -1,20 +1,21 @@
-import { sampleId, splitArticle, videoId, type ArticleEvent } from './shared.ts';
+import { maxCaptionCharacters, maxCaptionFileBytes, sampleId, splitArticle, videoId, type ArticleEvent } from './shared.ts';
 import { previewArticle, sample } from './server/demo.ts';
-import { articleDeltas } from './server/gemini.ts';
+import { addYoutubeTitle, parseCaptionExport } from './server/caption-export.ts';
+import { articleDeltas, type GeminiEnv } from './server/gemini.ts';
 import { ArticleRun } from './server/run.ts';
-import { getTranscript, type TranscriptEnv } from './server/subtitles.ts';
+import { CaptionsUnavailable, getTranscript, type Transcript, type TranscriptEnv } from './server/subtitles.ts';
 import { fetchYoutubeViaWebshare } from './server/webshare.ts';
 
 export { ArticleRun };
 
-type Env = TranscriptEnv & {
+type Env = TranscriptEnv & GeminiEnv & {
   WEBSHARE_PROXY_URL?: string;
   RUNS: DurableObjectNamespace<ArticleRun>;
   GENERATION_LIMIT: RateLimit;
   SUMMARY_LIMIT: RateLimit;
 };
 
-const maxRequestBytes = 16_384;
+const maxRequestBytes = maxCaptionFileBytes + 16_384;
 const errorJson = (error: string, status: number) => Response.json({ error }, {
   status, headers: { 'Cache-Control': 'no-store' },
 });
@@ -42,10 +43,13 @@ async function readInput(request: Request): Promise<Record<string, unknown>> {
   return body;
 }
 
-function streamArticle(env: Env, id: string, instructions: string, preview: boolean) {
+function streamArticle(env: Env, id: string, instructions: string, preview: boolean, imported?: Transcript) {
   const abort = new AbortController();
   const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(125_000)]);
   const encoder = new TextEncoder();
+  const requestId = crypto.randomUUID();
+  const started = Date.now();
+  let stage = 'captions';
   let closed = false;
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -56,12 +60,16 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
         try {
           send({ type: 'status', message: preview ? '正在打开示例' : '正在读取视频字幕' });
           const proxyUrl = env.WEBSHARE_PROXY_URL;
-          const source = preview ? { ...sample, source: 'preview' as const } : await getTranscript(id, env, signal, {
-            proxy: proxyUrl ? (url, deadline) => fetchYoutubeViaWebshare(url, proxyUrl, deadline) : undefined,
-            status: message => send({ type: 'status', message }),
-          });
+          const source = preview ? { ...sample, source: 'preview' as const }
+            : imported ? await addYoutubeTitle(imported, signal)
+              : await getTranscript(id, env, signal, {
+                  proxy: proxyUrl ? (url, deadline) => fetchYoutubeViaWebshare(url, proxyUrl, deadline) : undefined,
+                  status: message => send({ type: 'status', message }),
+                });
           const { transcript, ...video } = source;
-          if (transcript.length > 350_000) throw new Error('字幕超出 35 万字符，请选择较短的视频。');
+          if (transcript.length > maxCaptionCharacters) throw new Error('字幕超出 35 万字符，请选择较短的视频。');
+          console.info('article captions ready', { requestId, source: video.source, ms: Date.now() - started });
+          stage = 'article';
           send({ type: 'source', video });
           send({ type: 'status', message: preview ? '正在呈现示例文章' : '正在生成中文文章' });
           let article = '';
@@ -80,18 +88,28 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
           }
           signal.throwIfAborted();
           const { title, sections } = splitArticle(article);
-          if (!title || sections.length < 2 || sections.some(section => !section.body.trim())) {
+          if (!title || !sections.length || sections.some(section => !section.body.trim())) {
             throw new Error('文章未形成完整章节，请重新生成。');
           }
           const runId = crypto.randomUUID();
+          stage = 'storage';
           await env.RUNS.getByName(runId).save({ video, transcript, article });
+          console.info('article complete', { requestId, sections: sections.length, ms: Date.now() - started });
           send({ type: 'done', runId, sectionCount: sections.length });
         } catch (error) {
           if (!closed) {
+            const code = error instanceof CaptionsUnavailable ? 'CAPTIONS_UNAVAILABLE' : undefined;
+            const details = error instanceof Error ? error as Error & { retryable?: boolean; overloaded?: boolean } : undefined;
+            const internalReference = /^internal error; reference = ([a-z0-9]+)$/i.exec(details?.message ?? '')?.[1];
             const message = signal.aborted ? '文章生成超时，请重试。'
-              : error instanceof Error && error.name === 'Error' ? error.message
-                : '文章生成失败，请重试。';
-            send({ type: 'error', message });
+              : stage === 'storage' ? '正文已生成，暂时无法保存章节总结所需的上下文，请重试。'
+                : details && !internalReference && (code || details.name === 'Error') ? details.message
+                  : '文章生成失败，请重试。';
+            console.warn('article failed', {
+              requestId, stage, code: code ?? 'UPSTREAM_OR_FORMAT', ms: Date.now() - started,
+              internalReference, retryable: details?.retryable, overloaded: details?.overloaded,
+            });
+            send({ type: 'error', message, code });
           }
         } finally {
           if (!closed) controller.close();
@@ -104,7 +122,7 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
     },
   });
   return new Response(body, {
-    headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store, no-transform', 'X-Content-Type-Options': 'nosniff' },
+    headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store, no-transform', 'X-Content-Type-Options': 'nosniff', 'X-Request-ID': requestId },
   });
 }
 
@@ -137,8 +155,17 @@ export default {
     if (body.instructions !== undefined && typeof body.instructions !== 'string') return errorJson('生成要求必须是文字。', 400);
     const instructions = (body.instructions ?? '').trim();
     if (instructions.length > 1000) return errorJson('生成要求最多 1000 个字符。', 400);
+    let imported: Transcript | undefined;
+    if (body.captionExport !== undefined) {
+      if (preview || typeof body.captionExport !== 'string') return errorJson('字幕文件格式无效。', 400);
+      try {
+        imported = parseCaptionExport(body.captionExport, id);
+      } catch (error) {
+        return errorJson(error instanceof Error ? error.message : '字幕文件格式无效。', 400);
+      }
+    }
     if (!preview && !env.GEMINI_API_KEY) return errorJson('服务尚未配置 Gemini 密钥。你仍可查看内置示例。', 503);
     if (!(await env.GENERATION_LIMIT.limit({ key })).success) return errorJson('生成请求过于频繁，请稍后再试。', 429);
-    return streamArticle(env, id, instructions, preview);
+    return streamArticle(env, id, instructions, preview, imported);
   },
 } satisfies ExportedHandler<Env>;

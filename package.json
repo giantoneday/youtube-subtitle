@@ -11,10 +11,12 @@
     "dev": "wrangler dev",
     "check": "tsc --noEmit && tsc --noEmit -p tsconfig.worker.json",
     "test": "node --experimental-strip-types --test test/*.test.ts",
+    "test:live": "node --experimental-strip-types test/live-captions.mjs",
     "deploy": "wrangler deploy"
   },
   "dependencies": {
     "@reclaimprotocol/tls": "0.1.5",
+    "@streamparser/json": "0.0.26",
     "dompurify": "^3.5.1",
     "marked": "^18.4.0"
   },

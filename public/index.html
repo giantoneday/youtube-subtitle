@@ -33,6 +33,12 @@
         <div class="input-wrap"><span class="link-icon" aria-hidden="true"></span><input id="video-url" name="url" type="url" inputmode="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off" required maxlength="2048"></div>
         <div class="label-row"><label for="instructions">生成要求 <span>选填</span></label><span id="count" aria-hidden="true">0 / 1000</span></div>
         <textarea id="instructions" name="instructions" maxlength="1000" rows="3" placeholder="例如：写给刚入行的产品经理，保留关键观点，避免专业术语。"></textarea>
+        <details id="caption-import" class="caption-import">
+          <summary>导入 YouTube 原字幕</summary>
+          <label for="caption-file">转录 TXT 文件</label>
+          <input id="caption-file" type="file" accept=".txt,text/plain" aria-describedby="caption-help">
+          <p id="caption-help">选择包含视频 ID 和时间戳的 YouTube 转录导出文件，适用于自动读取受限的情况。</p>
+        </details>
         <div class="form-actions">
           <button class="primary" id="submit" type="submit"><span class="spark" aria-hidden="true">✦</span>生成文章</button>
           <button class="secondary" id="cancel" type="button" hidden>停止生成</button>

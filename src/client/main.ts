@@ -1,6 +1,6 @@
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
-import { sampleUrl, splitArticle, summaryFields, textLines, videoId, type ArticleEvent, type Summary } from '../shared.ts';
+import { maxCaptionFileBytes, sampleUrl, splitArticle, summaryFields, textLines, videoId, type ArticleEvent, type Summary } from '../shared.ts';
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
@@ -9,6 +9,8 @@ function element<T extends HTMLElement = HTMLElement>(id: string): T {
 const form = element<HTMLFormElement>('form');
 const url = element<HTMLInputElement>('video-url');
 const instructions = element<HTMLTextAreaElement>('instructions');
+const captionInput = element<HTMLInputElement>('caption-file');
+const captionImport = element<HTMLDetailsElement>('caption-import');
 const submit = element<HTMLButtonElement>('submit');
 const cancel = element<HTMLButtonElement>('cancel');
 const resultCancel = element<HTMLButtonElement>('result-cancel');
@@ -185,10 +187,13 @@ async function generate(isPreview: boolean) {
   setBusy(true);
 
   try {
+    const file = isPreview ? undefined : captionInput.files?.[0];
+    if (file && file.size > maxCaptionFileBytes) throw new Error('字幕文件过大，请选择较短的视频。');
+    const captionExport = file ? await file.text() : undefined;
     const response = await fetch('/api/articles', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(isPreview ? { preview: true } : { url: url.value, instructions: instructions.value }),
+      body: JSON.stringify(isPreview ? { preview: true } : { url: url.value, instructions: instructions.value, captionExport }),
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -206,7 +211,7 @@ async function generate(isPreview: boolean) {
         case 'source':
           source.textContent = event.video.source === 'preview' ? '示例预览'
             : event.video.source === 'sample' ? '内置示例素材'
-              : event.video.source === 'gemini' ? 'Gemini 语音转录'
+              : event.video.source === 'imported' ? '导入原字幕 · 已核对视频 ID'
               : [event.video.source === 'webshare' ? '原字幕（Webshare）' : '视频字幕', event.video.language].filter(Boolean).join(' · ');
           watch.href = `https://www.youtube.com/watch?v=${event.video.id}`;
           watch.title = event.video.title;
@@ -226,6 +231,7 @@ async function generate(isPreview: boolean) {
           paint();
           return;
         case 'error':
+          if (event.code === 'CAPTIONS_UNAVAILABLE') captionImport.open = true;
           throw new Error(event.message);
       }
     }

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { articleDeltas, summarize } from '../src/server/gemini.ts';
+import { parseCaptionExport } from '../src/server/caption-export.ts';
 import { getTranscript } from '../src/server/subtitles.ts';
 import { sampleId } from '../src/shared.ts';
 
 const env = { GEMINI_API_KEY: 'test-key', GEMINI_MODEL: 'test-model' };
+const captionEnv = {};
 const signal = new AbortController().signal;
 
 test('reads YouTube player tracks, prioritizes manual captions and normalizes segments', async t => {
@@ -28,13 +30,13 @@ test('reads YouTube player tracks, prioritizes manual captions and normalizes se
       { segs: [{ utf8: '第二句' }] },
     ] });
   });
-  const result = await getTranscript(sampleId, env, signal);
+  const result = await getTranscript(sampleId, captionEnv, signal);
   assert.equal(requests.mock.callCount(), 2);
   assert.equal(result.transcript, '字幕 内容\n第二句');
   assert.equal(result.title, '一个带有 } 的标题');
 });
 
-test('uses native provider fallback and limits the internal fixture to the example ID', async t => {
+test('uses the native provider without substituting the internal preview', async t => {
   t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
     const url = new URL(String(input));
     if (url.hostname === 'www.youtube.com') return new Response(null, { status: 403 });
@@ -42,33 +44,42 @@ test('uses native provider fallback and limits the internal fixture to the examp
     assert.equal(url.searchParams.get('mode'), 'native');
     return Response.json({ content: '原有字幕', lang: 'zh' });
   });
-  const noGemini = { GEMINI_MODEL: 'test-model' };
-  assert.equal((await getTranscript('AAAAAAAAAAA', { ...noGemini, SUPADATA_API_KEY: 'test-provider' }, signal)).source, 'supadata');
-  assert.equal((await getTranscript(sampleId, noGemini, signal)).source, 'sample');
-  await assert.rejects(getTranscript('AAAAAAAAAAA', noGemini, signal), /无法取得/);
+  assert.equal((await getTranscript('AAAAAAAAAAA', { SUPADATA_API_KEY: 'test-provider' }, signal)).source, 'supadata');
+  await assert.rejects(getTranscript(sampleId, captionEnv, signal), /无法取得.*原字幕/);
 });
 
-test('recovers a public video transcript when YouTube serves an anonymous login challenge', async t => {
+test('does not ask Gemini to invent a transcript when YouTube is blocked', async t => {
   const id = 'dm8-gNin76c';
   const requests = t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     assert.equal(init?.redirect, 'manual', 'Use a redirect mode supported by Workers');
     const url = new URL(String(input));
-    if (url.hostname === 'www.youtube.com') {
-      return new Response('<script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED"}};</script>');
-    }
-    assert.equal(url.hostname, 'generativelanguage.googleapis.com');
-    assert.match(url.pathname, /:generateContent$/);
-    const payload = JSON.parse(String(init?.body));
-    assert.ok(payload.contents[0].parts.some((part: { fileData?: { fileUri: string } }) =>
-      part.fileData?.fileUri === `https://www.youtube.com/watch?v=${id}`));
-    return Response.json({
-      candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"transcript":"Action. Are you in the fast lane?"}' }] } }],
-    });
+    assert.equal(url.hostname, 'www.youtube.com');
+    return new Response('<script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED"}};</script>');
   });
-  const source = await getTranscript(id, env, signal);
-  assert.equal(requests.mock.callCount(), 2);
-  assert.equal(source.source, 'gemini');
-  assert.equal(source.transcript, 'Action. Are you in the fast lane?');
+  await assert.rejects(getTranscript(id, captionEnv, signal), /无法取得.*原字幕/);
+  assert.equal(requests.mock.callCount(), 1);
+});
+
+test('rejects a caption track explicitly associated with a different video', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(
+    '<script>var ytInitialPlayerResponse = {"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=AAAAAAAAAAA","languageCode":"en"}]}}};</script>',
+  ));
+  await assert.rejects(getTranscript(sampleId, captionEnv, signal), /无法取得.*原字幕/);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('accepts real export format and rejects a different ID, invalid cues, or empty input', () => {
+  const header = `YouTube transcript\r\nVideo ID: ${sampleId}\r\nLanguage: en-US\r\nCaptions: auto-generated\r\n\r\n`;
+  const exact = '[0:05] Hello, world.';
+  const result = parseCaptionExport('\uFEFF' + header + exact, sampleId);
+  assert.equal(result.source, 'imported');
+  assert.equal(result.id, sampleId);
+  assert.equal(result.language, 'en-US');
+  assert.equal(result.transcript, exact);
+  assert.throws(() => parseCaptionExport(header + exact, 'AAAAAAAAAAA'), /不匹配/);
+  assert.throws(() => parseCaptionExport(header + '[0:05]', sampleId), /没有有效/);
+  assert.throws(() => parseCaptionExport(header, sampleId), /没有有效/);
+  assert.throws(() => parseCaptionExport('x'.repeat(350_001), sampleId), /超出/);
 });
 
 test('retries the video page and original subtitle track through Webshare after a verification page', async t => {
@@ -88,7 +99,7 @@ test('retries the video page and original subtitle track through Webshare after 
     return Response.json({ events: [{ segs: [{ utf8: '原字幕' }] }] });
   });
   const messages: string[] = [];
-  const result = await getTranscript(id, env, signal, { proxy, status: message => messages.push(message) });
+  const result = await getTranscript(id, captionEnv, signal, { proxy, status: message => messages.push(message) });
   assert.equal(direct.mock.callCount(), 1);
   assert.equal(proxy.mock.callCount(), 2);
   assert.equal(result.source, 'webshare');
@@ -100,7 +111,7 @@ test('skips Webshare for private videos with no public verification prompt', asy
   t.mock.method(globalThis, 'fetch', async () =>
     new Response('<script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"This video is private"}};</script>'));
   const proxy = t.mock.fn(async () => new Response());
-  await assert.rejects(getTranscript('AAAAAAAAAAA', { GEMINI_MODEL: 'test-model' }, signal, { proxy }), /无法取得/);
+  await assert.rejects(getTranscript('AAAAAAAAAAA', captionEnv, signal, { proxy }), /无法取得/);
   assert.equal(proxy.mock.callCount(), 0);
 });
 
@@ -111,52 +122,79 @@ test('retries when a listed subtitle track returns an empty successful response'
   const proxy = t.mock.fn(async (url: URL) => url.pathname === '/watch' ? new Response(player)
     : Response.json({ events: [{ segs: [{ utf8: '真实字幕' }] }] }));
   const messages: string[] = [];
-  const result = await getTranscript('dm8-gNin76c', env, signal, { proxy, status: message => messages.push(message) });
+  const result = await getTranscript('dm8-gNin76c', captionEnv, signal, { proxy, status: message => messages.push(message) });
   assert.equal(proxy.mock.callCount(), 2);
   assert.equal(result.source, 'webshare');
   assert.match(messages[0], /字幕轨返回空内容/);
 });
 
-test('uses Gemini when YouTube also challenges the Webshare request', async t => {
-  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
-    if (new URL(String(input)).hostname === 'www.youtube.com') return new Response(null, { status: 429 });
-    return Response.json({
-      candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"transcript":"Spoken text."}' }] } }],
-    });
-  });
+test('fails closed when YouTube also challenges the Webshare request', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 429 }));
   const proxy = t.mock.fn(async () => new Response(null, { status: 303, headers: { Location: 'https://www.google.com/sorry/index' } }));
   const messages: string[] = [];
-  const result = await getTranscript('dm8-gNin76c', env, signal, { proxy, status: message => messages.push(message) });
+  await assert.rejects(getTranscript('dm8-gNin76c', captionEnv, signal, { proxy, status: message => messages.push(message) }), /无法取得.*原字幕/);
   assert.equal(proxy.mock.callCount(), 1);
-  assert.equal(result.source, 'gemini');
   assert.ok(messages.some(message => message.includes('仍遇到 YouTube 验证')));
 });
 
-test('forwards Gemini deltas and keeps generation requirements in the input', async t => {
-  const input = { instructions: '写给产品经理', transcript: '字幕文本' };
+const articleInput = { title: '视频标题', transcript: '字幕文本', instructions: '面向儿童，中英双语' };
+const sse = (candidates: object[]) =>
+  candidates.map(candidate => `data: ${JSON.stringify({ candidates: [candidate] })}`).join('\r\n\r\n');
+
+test('streams structured bilingual sections with quotes from the submitted captions', async t => {
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     assert.match(url, /:streamGenerateContent\?alt=sse$/);
     const payload = JSON.parse(String(init.body));
-    assert.equal(payload.contents[0].parts[0].text, JSON.stringify(input));
-    assert.match(payload.systemInstruction.parts[0].text, /中英双语/);
-    const sse = [
-      { content: { parts: [{ text: '推理', thought: true }, { text: '# 标题' }] } },
-      { content: { parts: [{ text: '\n## 一节' }] }, finishReason: 'STOP' },
-    ].map(candidate => `data: ${JSON.stringify({ candidates: [candidate] })}`).join('\r\n\r\n');
-    return new Response(sse);
+    assert.deepEqual(JSON.parse(payload.contents[0].parts[0].text), { ...articleInput, transcript: '1. 字幕文本' });
+    assert.equal(payload.generationConfig.responseMimeType, 'application/json');
+    assert.ok(payload.generationConfig.responseSchema.properties.sections.items.required.includes('english'));
+    return new Response(sse([
+      { content: { parts: [{ text: '推理', thought: true }, { text: '{"title":"标题","intro":"导语",' }] } },
+      { content: { parts: [{ text: '"sections":[{"heading":"一节","body":"正文","english":"Read this part.","evidence":[1]}]}' }] }, finishReason: 'STOP' },
+    ]));
   });
   const output = [];
-  for await (const delta of articleDeltas(env, input, signal)) output.push(delta);
-  assert.deepEqual(output, ['# 标题', '\n## 一节']);
+  for await (const delta of articleDeltas(env, articleInput, signal)) output.push(delta);
+  assert.equal(output[0], '# 标题\n\n');
+  assert.equal(output[1], '导语\n\n');
+  assert.match(output[2], /## 一节[\s\S]*Read this part\.[\s\S]*> 字幕文本/);
+});
+
+test('refuses to stream a chapter with evidence outside this transcript', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(sse([
+    { content: { parts: [{ text: '{"title":"标题","intro":"导语","sections":[{"heading":"一节","body":"正文","english":"Text.","evidence":[999]}]}' }] }, finishReason: 'STOP' },
+  ])));
+  const stream = articleDeltas(env, articleInput, signal);
+  await assert.rejects(async () => { for await (const _ of stream) { /* drain */ } }, /未匹配/);
 });
 
 test('rejects a stream that closes before Gemini reports completion', async t => {
-  t.mock.method(globalThis, 'fetch', async () => new Response(
-    'data: {"candidates":[{"content":{"parts":[{"text":"部分正文"}]}}]}\n\n',
-  ));
-  const stream = articleDeltas(env, {}, signal);
-  assert.equal((await stream.next()).value, '部分正文');
+  t.mock.method(globalThis, 'fetch', async () => new Response(sse([
+    { content: { parts: [{ text: '{"title":"部分正文","intro":' }] } },
+  ])));
+  const stream = articleDeltas(env, articleInput, signal);
+  assert.equal((await stream.next()).value, '# 部分正文\n\n');
   await assert.rejects(stream.next(), /提前结束/);
+});
+
+test('retries a temporary Gemini gateway error once before streaming', async t => {
+  let calls = 0;
+  const request = t.mock.method(globalThis, 'fetch', async () => {
+    if (++calls === 1) return new Response(null, { status: 503 });
+    return new Response(sse([
+      { content: { parts: [{ text: '{"title":"标题","intro":"导语","sections":[{"heading":"一节","body":"正文","english":"Source.","evidence":[1]}]}' }] }, finishReason: 'STOP' },
+    ]));
+  });
+  let result = '';
+  for await (const delta of articleDeltas(env, articleInput, signal)) result += delta;
+  assert.equal(request.mock.callCount(), 2);
+  assert.match(result, /## 一节/);
+});
+
+test('reports a Gemini quota error without retrying it', async t => {
+  const request = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 429 }));
+  await assert.rejects(articleDeltas(env, articleInput, signal).next(), /达到限额/);
+  assert.equal(request.mock.callCount(), 1);
 });
 
 test('requests and validates the six structured Gemini summary fields', async t => {
