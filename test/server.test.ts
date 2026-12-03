@@ -36,16 +36,35 @@ test('reads YouTube player tracks, prioritizes manual captions and normalizes se
   assert.equal(result.title, '一个带有 } 的标题');
 });
 
-test('uses the native provider without substituting the internal preview', async t => {
+test('keeps native provider captions as timestamped lines for article evidence', async t => {
   t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
     const url = new URL(String(input));
     if (url.hostname === 'www.youtube.com') return new Response(null, { status: 403 });
     assert.equal(url.hostname, 'api.supadata.ai');
     assert.equal(url.searchParams.get('mode'), 'native');
-    return Response.json({ content: '原有字幕', lang: 'zh' });
+    assert.equal(url.searchParams.get('text'), 'false');
+    assert.equal(url.searchParams.get('url'), 'https://www.youtube.com/watch?v=AAAAAAAAAAA');
+    return Response.json({ content: [
+      { text: '原有\n字幕', offset: 0 },
+      { text: '第二句', offset: 62_500 },
+      { text: '无效时间', offset: -1 },
+      { text: '  ', offset: 64_000 },
+    ], lang: 'zh' });
   });
-  assert.equal((await getTranscript('AAAAAAAAAAA', { SUPADATA_API_KEY: 'test-provider' }, signal)).source, 'supadata');
+  const result = await getTranscript('AAAAAAAAAAA', { SUPADATA_API_KEY: 'test-provider' }, signal);
+  assert.equal(result.source, 'supadata');
+  assert.equal(result.transcript, '[0:00] 原有 字幕\n[1:02] 第二句');
   await assert.rejects(getTranscript(sampleId, captionEnv, signal), /无法取得.*原字幕/);
+});
+
+test('rejects unavailable or mismatched native provider captions', async t => {
+  let nativeResponse = () => new Response(null, { status: 206 });
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) =>
+    new URL(String(input)).hostname === 'www.youtube.com' ? new Response(null, { status: 403 }) : nativeResponse());
+  const env = { SUPADATA_API_KEY: 'test-provider' };
+  await assert.rejects(getTranscript(sampleId, env, signal), /无法取得.*原字幕/);
+  nativeResponse = () => Response.json({ content: [{ text: '另一支影片', offset: 0 }], videoId: 'AAAAAAAAAAA' });
+  await assert.rejects(getTranscript(sampleId, env, signal), /无法取得.*原字幕/);
 });
 
 test('does not ask Gemini to invent a transcript when YouTube is blocked', async t => {
@@ -147,6 +166,7 @@ test('streams structured bilingual sections with quotes from the submitted capti
     const payload = JSON.parse(String(init.body));
     assert.deepEqual(JSON.parse(payload.contents[0].parts[0].text), { ...articleInput, transcript: '1. 字幕文本' });
     assert.equal(payload.generationConfig.responseMimeType, 'application/json');
+    assert.equal(payload.generationConfig.responseSchema.properties.sections.maxItems, 1);
     assert.ok(payload.generationConfig.responseSchema.properties.sections.items.required.includes('english'));
     return new Response(sse([
       { content: { parts: [{ text: '推理', thought: true }, { text: '{"title":"标题","intro":"导语",' }] } },

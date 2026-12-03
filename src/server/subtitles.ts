@@ -96,17 +96,32 @@ async function youtube(id: string, source: 'youtube' | 'webshare', request: Yout
 
 async function supadata(id: string, key: string, signal: AbortSignal): Promise<Transcript | undefined> {
   const query = new URLSearchParams({
-    url: `https://www.youtube.com/watch?v=${id}`, text: 'true', mode: 'native',
+    url: `https://www.youtube.com/watch?v=${id}`, text: 'false', mode: 'native',
   });
   const response = await fetch(`https://api.supadata.ai/v1/transcript?${query}`, {
     headers: { 'x-api-key': key }, signal, redirect: 'manual',
   });
-  if (response.status !== 200) return;
-  const data = await response.json<{ content?: string; lang?: string; videoId?: string }>();
+  if (response.status !== 200) {
+    console.warn('Supadata native transcript unavailable', { id, status: response.status });
+    return;
+  }
+  const data = await response.json<{
+    content?: Array<{ text?: unknown; offset?: unknown } | null>; lang?: string; videoId?: string;
+  }>();
   if (data.videoId && data.videoId !== id) return;
-  const transcript = typeof data.content === 'string' ? data.content.trim() : '';
-  if (!transcript) return;
-  return { id, title: 'YouTube 视频', source: 'supadata', language: data.lang, transcript };
+  if (!Array.isArray(data.content)) return;
+  const lines = [];
+  for (const segment of data.content) {
+    if (typeof segment?.text !== 'string' || typeof segment.offset !== 'number'
+      || !Number.isFinite(segment.offset) || segment.offset < 0) continue;
+    const text = segment.text.replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    const seconds = Math.floor(segment.offset / 1000);
+    const time = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+    lines.push(`[${time}] ${text}`);
+  }
+  if (!lines.length) return;
+  return { id, title: 'YouTube 视频', source: 'supadata', language: data.lang, transcript: lines.join('\n') };
 }
 
 export async function getTranscript(

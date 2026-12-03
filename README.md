@@ -44,7 +44,7 @@ Captions: auto-generated
 [0:05] Example caption.
 ```
 
-自动抓取只接受 YouTube 原字幕或 Supadata 的 `native` 结果。自动来源都取不到时，返回 `CAPTIONS_UNAVAILABLE` 并打开导入选项。题目示例文章可单独预览。
+自动抓取只接受 YouTube 原字幕或 Supadata 的 `native` 结果。Supadata 的字幕按时间戳分行，用于生成可回查的章节引文。自动来源都取不到时，返回 `CAPTIONS_UNAVAILABLE` 并打开导入选项。题目示例文章可单独预览。
 
 ## 整体架构
 
@@ -186,7 +186,7 @@ npm run deploy -- --dry-run
 npm run test:live -- https://your-worker.workers.dev video1.txt video2.txt video3.txt
 ```
 
-配置 `SUPADATA_API_KEY` 后，用以下命令验收只提交 YouTube 链接的流程。导出的 TXT 仅供脚本在本地比对各章节引用。脚本要求实际字幕来源为 Supadata，并检查语言、双语文章和 5W1H。
+配置 `SUPADATA_API_KEY` 后，用以下命令验收只提交 YouTube 链接的流程。导出的 TXT 仅供脚本在本地按时间戳比对各章节引用。两份字幕在相近时间内的少量措辞差异计入 `quoteVariants`。脚本要求实际字幕来源为 Supadata，并检查语言、双语文章和 5W1H。
 
 ```sh
 npm run test:live -- https://your-worker.workers.dev --supadata video1.txt video2.txt video3.txt

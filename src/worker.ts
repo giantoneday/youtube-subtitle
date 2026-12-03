@@ -60,12 +60,13 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
         try {
           send({ type: 'status', message: preview ? '正在打开示例' : '正在读取视频字幕' });
           const proxyUrl = env.WEBSHARE_PROXY_URL;
-          const source = preview ? { ...sample, source: 'preview' as const }
-            : imported ? await addYoutubeTitle(imported, signal)
-              : await getTranscript(id, env, signal, {
+          const captions = preview ? { ...sample, source: 'preview' as const }
+            : imported ?? await getTranscript(id, env, signal, {
                   proxy: proxyUrl ? (url, deadline) => fetchYoutubeViaWebshare(url, proxyUrl, deadline) : undefined,
                   status: message => send({ type: 'status', message }),
                 });
+          const source = captions.source === 'imported' || captions.source === 'supadata'
+            ? await addYoutubeTitle(captions, signal) : captions;
           const { transcript, ...video } = source;
           if (transcript.length > maxCaptionCharacters) throw new Error('字幕超出 35 万字符，请选择较短的视频。');
           console.info('article captions ready', { requestId, source: video.source, ms: Date.now() - started });

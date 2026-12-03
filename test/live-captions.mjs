@@ -20,9 +20,37 @@ function post(path, body) {
 }
 
 const videoUrl = id => `https://www.youtube.com/watch?v=${id}`;
-const normalizeQuote = value => value
-  .replace(/^\s*\[(?:\d+:)?\d+:\d{2}\]\s*/gm, '')
+const cueTime = /^\s*\[((?:\d+:)?\d+:\d{2})\]\s*/;
+const normalizeQuote = value => value.replace(cueTime, '')
   .normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+const cueSeconds = line => cueTime.exec(line)?.[1].split(':').reduce((total, part) => total * 60 + Number(part), 0) ?? NaN;
+
+function sameCaptionPassage(quote, reference) {
+  const seconds = cueSeconds(quote);
+  if (!Number.isFinite(seconds)) return false;
+  const words = normalizeQuote(quote).split(' ').filter(Boolean);
+  // Long excerpts can be cut mid-word by the renderer.
+  if (quote.length === 180) words.pop();
+  if (!words.length) return false;
+  const nearby = reference.filter(cue => Math.abs(cue.seconds - seconds) <= 9).map(cue => cue.text).join(' ');
+  if (` ${nearby} `.includes(` ${words.join(' ')} `)) return 'exact';
+  if (words.length < 4) return false;
+
+  // Allow minor caption-track differences only within the same time window.
+  // Distance is measured against a contiguous span of the reference.
+  const candidates = nearby.split(' ').filter(Boolean);
+  let row = Array(candidates.length + 1).fill(0);
+  for (const [index, word] of words.entries()) {
+    const next = [index + 1];
+    for (const [offset, candidate] of candidates.entries()) {
+      next.push(Math.min(next[offset] + 1, row[offset + 1] + 1, row[offset] + Number(word !== candidate)));
+    }
+    row = next;
+  }
+  const limit = Math.min(2, Math.floor(words.length * 0.4));
+  return row.some(distance => distance <= limit) ? 'variant' : false;
+}
+
 const fixtures = await Promise.all(paths.map(async path => {
   const captionExport = await readFile(path, 'utf8');
   const id = /^Video ID:\s*([\w-]{11})\s*$/m.exec(captionExport)?.[1];
@@ -71,8 +99,10 @@ for (const { id, captionExport, reference } of fixtures) {
   assert.ok(done && chunks > 1, `${id} did not return a complete stream`);
   const { sections } = splitArticle(markdown);
   assert.equal(sections.length, done.sectionCount);
-  const quotes = new Set(reference.transcript.split('\n').map(line => line.slice(0, 180)));
-  const normalizedReference = ` ${normalizeQuote(reference.transcript)} `;
+  const referenceLines = reference.transcript.split('\n');
+  const quotes = new Set(referenceLines.map(line => line.slice(0, 180)));
+  const referenceCues = referenceLines.map(line => ({ seconds: cueSeconds(line), text: normalizeQuote(line) }));
+  let quoteVariants = 0;
 
   for (const section of sections) {
     const body = section.body.split('原字幕片段')[0];
@@ -81,12 +111,8 @@ for (const { id, captionExport, reference } of fixtures) {
     const evidence = section.body.split('\n').filter(line => line.startsWith('> ')).map(line => line.slice(2));
     assert.ok(evidence.length, `${id} [${requestId}] missing chapter evidence`);
     for (const line of evidence) {
-      const quote = normalizeQuote(line);
-      // The article truncates long evidence at 180 characters, possibly mid-word.
-      const snippet = line.length === 180 ? quote.replace(/\s+\S+$/, '') : quote;
-      const matches = useSupadata
-        ? snippet && normalizedReference.includes(` ${snippet} `)
-        : quotes.has(line);
+      const matches = useSupadata ? sameCaptionPassage(line, referenceCues) : quotes.has(line);
+      if (matches === 'variant') quoteVariants++;
       assert.ok(matches, `${id} [${requestId}] quote did not match the source file`);
     }
     const endpoint = `/api/runs/${done.runId}/sections/${section.id}/summary`;
@@ -103,5 +129,6 @@ for (const { id, captionExport, reference } of fixtures) {
   }
   const missing = await post(`/api/runs/${done.runId}/sections/99/summary`);
   assert.equal(missing.status, 404);
-  console.log(JSON.stringify({ id, requestId, source: video.source, chapters: sections.length, textEvents: chunks, summaries: 'passed' }));
+  console.log(JSON.stringify({ id, requestId, source: video.source, chapters: sections.length,
+    textEvents: chunks, quoteVariants, summaries: 'passed' }));
 }
