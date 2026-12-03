@@ -1,7 +1,7 @@
 import { maxCaptionCharacters, maxCaptionFileBytes, sampleId, splitArticle, videoId, type ArticleEvent } from './shared.ts';
 import { previewArticle, sample } from './server/demo.ts';
 import { addYoutubeTitle, parseCaptionExport } from './server/caption-export.ts';
-import { articleDeltas, type GeminiEnv } from './server/gemini.ts';
+import { articleDeltas, hasModelKey, type GeminiEnv } from './server/gemini.ts';
 import { ArticleRun } from './server/run.ts';
 import { CaptionsUnavailable, getTranscript, type Transcript, type TranscriptEnv } from './server/subtitles.ts';
 import { fetchYoutubeViaWebshare } from './server/webshare.ts';
@@ -169,7 +169,7 @@ export default {
         return errorJson(error instanceof Error ? error.message : '字幕文件格式无效。', 400);
       }
     }
-    if (!preview && !env.GEMINI_API_KEY) return errorJson('服务尚未配置 Gemini 密钥。你仍可查看内置示例。', 503);
+    if (!preview && !hasModelKey(env)) return errorJson('服务尚未配置模型密钥。你仍可查看内置示例。', 503);
     if (!(await env.GENERATION_LIMIT.limit({ key })).success) return errorJson('生成请求过于频繁，请稍后再试。', 429);
     return streamArticle(env, id, instructions, preview, imported);
   },

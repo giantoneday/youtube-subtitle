@@ -10,7 +10,7 @@
 ## 实现摘要
 
 - **获取和处理字幕**。Worker 解析视频 ID，读取 YouTube 字幕轨，优先人工字幕，并清理空行和相邻重复内容，保留时间戳。直连受限时按配置尝试 Webshare 和 Supadata 原字幕。自动获取失败时，可以导入带同一视频 ID 的字幕 TXT。
-- **调用 Gemini 并流式展示**。Worker 调用 Gemini 的 `streamGenerateContent`，解析 SSE 中的结构化结果，将完成的标题和章节转为 NDJSON 发送给浏览器。浏览器边读响应边渲染正文和目录。长视频按字幕顺序分段输出，每段通过引用校验后显示。
+- **调用模型并流式展示**。Worker 优先使用 DeepSeek 的流式接口，必要时调用 Gemini 的 `streamGenerateContent`。Worker 解析 SSE，将完整章节转为 NDJSON 发送给浏览器。长视频按字幕顺序分段输出，每段通过引用校验后显示。
 - **应用用户的生成要求**。默认生成简体中文对话稿。用户可指定受众、语言、文风和重点，例如「面向儿童，逐节提供中英双语」。长视频各段沿用同一份生成要求，章节引用对应本次取得的字幕。
 - **生成章节级 5W1H**。文章完成后，Worker 将文章和字幕保存到 SQLite Durable Object。读者展开某个章节时，服务端结合完整字幕和指定章节生成六项总结，再按章节缓存结果。
 - **工程取舍**。一个 Cloudflare Worker 托管页面与 API，使用原生 HTTP 流。长字幕限制并发，临时故障只重试受影响的分段。正文保留可回查的时间戳引用，完整字幕和全部章节各支持一键导出。
@@ -24,7 +24,7 @@ npm ci
 npm run dev
 ```
 
-打开 Wrangler 输出的地址。点击「预览文章」可以查看内置文章、流式展示和 5W1H。要实时生成，请复制 [.dev.vars.example](.dev.vars.example) 为 `.dev.vars`，填入 [Google AI Studio 的 Gemini API 密钥](https://aistudio.google.com/api-keys)，然后重启 Wrangler。可选的 `SUPADATA_API_KEY` 用于 YouTube 直连取字幕失败时的回退路径。模型通过 [wrangler.jsonc](wrangler.jsonc) 中的 `GEMINI_MODEL` 配置，默认为 `gemini-3.5-flash-lite`。
+打开 Wrangler 输出的地址。点击「预览文章」可以查看内置文章、流式展示和 5W1H。要实时生成，请复制 [.dev.vars.example](.dev.vars.example) 为 `.dev.vars`，配置 `DEEPSEEK_API_KEY` 或 `GEMINI_API_KEY`，然后重启 Wrangler。可选的 `SUPADATA_API_KEY` 用于 YouTube 直连取字幕失败时的回退路径。模型通过 [wrangler.jsonc](wrangler.jsonc) 配置。
 
 ## Cloudflare Workers 部署
 
@@ -36,7 +36,7 @@ npx wrangler secret put GEMINI_API_KEY
 
 首次部署会创建 SQLite Durable Object 绑定。使用 Supadata 时再执行 `npx wrangler secret put SUPADATA_API_KEY`。以 Wrangler 输出的 `workers.dev` 地址作为公开访问地址。没有 Cloudflare 登录时，可用 `npm run deploy -- --temporary` 部署短期预览，通过 Wrangler 返回的认领链接保留部署。临时预览也可以在未配置密钥时演示内置文章与总结。
 
-## 配置 DeepSeek 备用模型
+## 配置 DeepSeek 和模型优先级
 
 在 [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) 创建 API Key。部署到 Cloudflare Workers 时，将密钥保存为 Worker Secret。
 
@@ -46,7 +46,9 @@ npx wrangler secret put DEEPSEEK_API_KEY
 
 本地调试时，在 `.dev.vars` 中设置同名变量。默认模型为 `deepseek-flash`，可通过 `DEEPSEEK_MODEL` 覆盖。本地写入 `.dev.vars`，线上设置在 `wrangler.jsonc` 的 `vars` 中。
 
-配置 DeepSeek 后，生成文章或章节总结时，若 Gemini 首次请求和一次退避重试都在输出前遇到临时 HTTP 错误或连接失败，应用会把同一份请求交给 DeepSeek。如果 DeepSeek 调用失败，Worker 会再尝试配置的备用 Gemini。对于文章，长视频只切换失败的分段，并继续校验章节、原字幕引用和中英双语字段。未配置密钥时，继续使用 Gemini 内部的重试和备用模型。
+当前设置为 `MODEL_PROVIDER=deepseek`，生成正文和章节 5W1H 时优先使用 DeepSeek。DeepSeek 请求失败时切换到 Gemini。对于已经显示正文的单段文章，流中断时会保留已显示的内容并提示失败。长视频在分段校验通过后才发送正文，失败的分段可交给 Gemini 重试。
+
+在 `wrangler.jsonc` 中将 `MODEL_PROVIDER` 改为 `gemini` 后重新部署，即可恢复 Gemini 优先。两家密钥都存在时，Gemini 首次与一次重试都在输出前遇到临时故障，才会调用 DeepSeek。只配置一家密钥时，直接使用该模型。
 
 ## Webshare 原字幕回退
 
@@ -73,7 +75,7 @@ Captions: auto-generated
 
 ## 整体架构
 
-网页和 API 由同一个 Cloudflare Worker 部署提供。静态资源负责页面展示和交互，Worker API 编排字幕获取、Gemini 请求和流式响应。每次成功生成对应一个 SQLite Durable Object，用于保存正文、字幕和章节总结。
+网页和 API 由同一个 Cloudflare Worker 部署提供。静态资源负责页面展示和交互，Worker API 编排字幕获取、模型调用和流式响应。每次成功生成对应一个 SQLite Durable Object，用于保存正文、字幕和章节总结。
 
 ```mermaid
 flowchart LR
@@ -90,7 +92,7 @@ flowchart LR
         YouTube["YouTube 视频页与字幕"]
         Webshare["Webshare 代理"]
         Supadata["Supadata 原字幕 API"]
-        Gemini["Gemini API"]
+        Gemini["DeepSeek / Gemini API"]
     end
 
     Assets -->|页面和脚本| Browser
@@ -111,7 +113,7 @@ flowchart LR
 | [页面](public/index.html)和[客户端](src/client/main.ts) | 提交表单，读取增量并更新页面，按需打开章节总结 |
 | [Worker 入口](src/worker.ts) | 路由、输入校验、按 IP 限流、将模型增量转成 NDJSON |
 | [字幕模块](src/server/subtitles.ts)和 [Webshare](src/server/webshare.ts) | 选字幕轨、清洗 JSON3、执行代理与其他来源回退 |
-| [Gemini 客户端](src/server/gemini.ts) | 基于原字幕流式生成结构化章节，校验引文，生成结构化总结 |
+| [模型客户端](src/server/gemini.ts) | 调用 DeepSeek 或 Gemini 生成结构化章节，校验引文并生成章节总结 |
 | [ArticleRun](src/server/run.ts)和[共享解析](src/shared.ts) | 以 `runId` 保存一次生成的上下文，使用统一的章节编号并缓存总结 |
 
 ## 点击「生成文章」后的流程
@@ -124,7 +126,7 @@ sequenceDiagram
     participant UI as 浏览器
     participant API as Worker API
     participant CC as 字幕模块
-    participant AI as Gemini
+    participant AI as DeepSeek / Gemini
     participant Run as ArticleRun
 
     User->>UI: 点击「生成文章」
@@ -194,8 +196,8 @@ flowchart TD
 ## 实现
 
 - **字幕清洗**。Worker 从 YouTube 播放器数据读取同一视频的字幕轨，优先人工字幕，再优先中文、英文。JSON3 轨道会合并字幕片段并清除空行与相邻重复行。
-- **文章流式生成**。Worker 使用 Gemini 的 `streamGenerateContent` 接收结构化 SSE，逐节校验字段和字幕行号，再把原字幕片段与正文一并转成 NDJSON。浏览器逐帧更新标题、目录和 Markdown 正文，使用允许列表净化后的 HTML 渲染。网络中断时保留已经展示的正文，生成完成后开放章节总结。
-- **长视频生成**。跨度达到 20 分钟或达到 4 万字符的字幕分段整理，字幕中的密集提问可进一步分段。受众、输出语言和文风要求随每段传给模型，明确要求缩小主题范围或限制篇幅时按整篇生成。每批最多并行两段。配置 DeepSeek 时，Gemini 遇到临时故障先退避重试一次，仍失败则切换至 DeepSeek。仅配置 Gemini 时，主模型连续两次遇到临时故障后可切换到 `GEMINI_FALLBACK_MODEL`（默认 `gemini-3.1-flash-lite`）。备用模型仍因临时故障失败时，退避后再尝试主模型一次。每段首尾章节须引用对应字幕区域，校验失败时仅重试该段一次。仍然失败时，页面保留已完成内容并提示中断。文章目录列出全部大章并支持独立滚动。
+- **文章流式生成**。DeepSeek 使用 Chat Completions 的流式模式，Gemini 使用 `streamGenerateContent`。Worker 解析结构化 SSE 并校验章节引用，再将正文与原字幕片段转为 NDJSON。浏览器逐帧更新正文与目录，生成完成后开放章节总结。
+- **长视频生成**。跨度达到 20 分钟或达到 4 万字符的字幕分段整理，字幕中的密集提问可进一步分段。受众、输出语言和文风要求随每段传给模型，明确要求缩小主题范围或限制篇幅时按整篇生成。每批最多并行两段。使用 Gemini 优先且配置 DeepSeek 时，Gemini 遇到临时故障先退避重试一次，仍失败则切换至 DeepSeek。仅配置 Gemini 时，主模型连续两次遇到临时故障后可切换到 `GEMINI_FALLBACK_MODEL`（默认 `gemini-3.1-flash-lite`）。备用模型仍因临时故障失败时，退避后再尝试主模型一次。每段首尾章节须引用对应字幕区域，校验失败时仅重试受影响的分段。仍然失败时，页面保留已完成内容并提示中断。文章目录列出全部大章并支持独立滚动。
 - **生成要求**。留空时按笔试题示例输出简体中文对话稿，依次呈现主题章节、小标题和带加粗发言人标签的对话，章节标题旁可展开 5W1H。用户也可指定任务重心、文体、受众及限制，例如「面向儿童，逐节提供中英双语」。要求与字幕分别放进模型的输入数据，系统指令约束章节结构和事实来源。表单上限为 1000 字符。
 - **章节 5W1H**。生成成功后，Worker 用随机生成编号将完整字幕、文章和来源写入 SQLite Durable Object，保留 24 小时。前端请求 `POST /api/runs/{runId}/sections/{sectionId}/summary`，无需请求体。服务端用同一套章节解析规则定位正文，结合整篇文章和完整字幕生成六字段 JSON，按章节校验和缓存。相同章节并发请求共享一次生成。
 - **工程取舍**。单个 Worker 托管静态页面和 API，使用原生 HTTP 流减少中间依赖。公开接口有长度和按 IP 的频率限制，密钥存放在 Worker secrets。字幕超出 35 万字符时提示选择较短视频，以保留章节总结所需的完整上下文。
@@ -210,7 +212,7 @@ npm run deploy -- --dry-run
 
 测试覆盖视频链接、字幕回退、导入 ID 不匹配、字幕缺失、无效引文、跨分块文本流和 Gemini 六字段响应。在线上验证真实生成时，应同时检查字幕来源、`done` 事件、每节原字幕片段和 5W1H。Worker 日志记录请求 ID、阶段、来源和耗时，可用响应头 `X-Request-ID` 关联。
 
-使用已导出的真实字幕文件做线上验收时，可以运行以下命令。脚本会实际调用 Gemini，并校验导入来源、双语章节、字幕引用、5W1H 缓存和输入错误。
+使用已导出的真实字幕文件做线上验收时，可以运行以下命令。脚本会实际调用配置的模型，并校验导入来源、双语章节、字幕引用、5W1H 缓存和输入错误。
 
 ```sh
 npm run test:live -- https://your-worker.workers.dev video1.txt video2.txt video3.txt

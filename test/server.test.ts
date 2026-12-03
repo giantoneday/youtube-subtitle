@@ -415,6 +415,47 @@ test('uses DeepSeek after the Gemini request and one retry fail', async t => {
   assert.match(result, /\n\nThe video mentions a robot\.\n\n原字幕片段\n\n> \[0:00\] The video mentions a robot\./);
 });
 
+test('streams completed chapters from DeepSeek first without waiting for completion', async t => {
+  const encoder = new TextEncoder();
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  const request = t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(url, 'https://api.deepseek.com/chat/completions');
+    assert.equal(JSON.parse(String(init.body)).stream, true);
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+        const content = '{"sections":[{"heading":"一节","body":"正文","english":"Source.","evidence":["1",2,3,4,5]}],"intro":"导语","title":"标题"}';
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`));
+      },
+    }));
+  });
+  const input = { ...articleInput, transcript: '第一行\n第二行\n第三行\n第四行\n第五行' };
+  const stream = articleDeltas({ ...env, MODEL_PROVIDER: 'deepseek', DEEPSEEK_API_KEY: 'ds-test-key' }, input, signal);
+  assert.match(String((await stream.next()).value), /^# 标题/);
+  assert.match(String((await stream.next()).value), /^导语/);
+  const chapter = String((await stream.next()).value);
+  assert.match(chapter, /^## 一节[\s\S]*> 第一行\n>\n> 第三行\n>\n> 第五行/);
+  streamController.enqueue(encoder.encode('data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'));
+  streamController.close();
+  assert.equal((await stream.next()).done, true);
+  assert.equal(request.mock.callCount(), 1);
+});
+
+test('falls back to Gemini when the DeepSeek primary rejects its request', async t => {
+  const request = t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === 'https://api.deepseek.com/chat/completions') return new Response(null, { status: 429 });
+    return new Response(sse([
+      { content: { parts: [{ text: '{"title":"标题","intro":"导语","sections":[{"heading":"一节","body":"正文","english":"Source.","evidence":[1]}]}' }] }, finishReason: 'STOP' },
+    ]));
+  });
+  let result = '';
+  const configured = { ...env, MODEL_PROVIDER: 'deepseek' as const, DEEPSEEK_API_KEY: 'ds-test-key' };
+  for await (const delta of articleDeltas(configured, articleInput, signal)) result += delta;
+  assert.deepEqual(request.mock.calls.map(call => new URL(String(call.arguments[0])).hostname),
+    ['api.deepseek.com', 'generativelanguage.googleapis.com']);
+  assert.match(result, /## 一节/);
+});
+
 test('does not retry or switch providers for a permanently invalid Gemini request', async t => {
   const request = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 400 }));
   await assert.rejects(articleDeltas({ ...env, DEEPSEEK_API_KEY: 'ds-test-key' }, articleInput, signal).next(), /Gemini/);
