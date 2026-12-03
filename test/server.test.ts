@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { marked } from 'marked';
 import { articleDeltas, summarize } from '../src/server/gemini.ts';
 import { parseCaptionExport } from '../src/server/caption-export.ts';
 import { getTranscript } from '../src/server/subtitles.ts';
@@ -196,23 +197,33 @@ test('streams default dialogue with subtopics and attributed multi-paragraph tur
 });
 
 test('streams structured bilingual sections with quotes from the submitted captions', async t => {
+  const cues = [
+    '[1:46] middle of the AI revolution. Mark, what',
+    '[1:51] >> First of all, I I would say this is the',
+    '[5:27] three years in um to, you know,',
+  ];
+  const input = { ...articleInput, transcript: cues.join('\n') };
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     assert.match(url, /:streamGenerateContent\?alt=sse$/);
     const payload = JSON.parse(String(init.body));
-    assert.deepEqual(JSON.parse(payload.contents[0].parts[0].text), { ...articleInput, transcript: '1. 字幕文本' });
+    assert.deepEqual(JSON.parse(payload.contents[0].parts[0].text), {
+      ...input, transcript: cues.map((cue, index) => `${index + 1}. ${cue}`).join('\n'),
+    });
     assert.equal(payload.generationConfig.responseMimeType, 'application/json');
     assert.equal(payload.generationConfig.responseSchema.properties.sections.maxItems, 1);
     assert.ok(payload.generationConfig.responseSchema.properties.sections.items.required.includes('english'));
     return new Response(sse([
       { content: { parts: [{ text: '推理', thought: true }, { text: '{"title":"标题","intro":"导语",' }] } },
-      { content: { parts: [{ text: '"sections":[{"heading":"一节","body":"正文","english":"Read this part.","evidence":[1]}]}' }] }, finishReason: 'STOP' },
+      { content: { parts: [{ text: '"sections":[{"heading":"一节","body":"正文","english":"Read this part.","evidence":[1,2,3]}]}' }] }, finishReason: 'STOP' },
     ]));
   });
   const output = [];
-  for await (const delta of articleDeltas(env, articleInput, signal)) output.push(delta);
+  for await (const delta of articleDeltas(env, input, signal)) output.push(delta);
   assert.equal(output[0], '# 标题\n\n');
   assert.equal(output[1], '导语\n\n');
-  assert.match(output[2], /## 一节[\s\S]*Read this part\.[\s\S]*> 字幕文本/);
+  assert.match(output[2], /## 一节[\s\S]*Read this part\./);
+  const html = marked.parse(output[2], { async: false });
+  assert.match(html, /<blockquote>\s*<p>\[1:46\][^<]+<\/p>\s*<p>\[1:51\][^<]+<\/p>\s*<p>\[5:27\][^<]+<\/p>\s*<\/blockquote>/);
 });
 
 test('refuses to stream a chapter with evidence outside this transcript', async t => {

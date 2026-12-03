@@ -225,7 +225,7 @@ export async function* articleDeltas(env: GeminiEnv, data: ArticleInput, signal:
       || evidence.some(index => !Number.isInteger(index) || index < 1 || index > lines.length)) {
       throw new Error('Gemini 的章节引文未匹配到本次原字幕。');
     }
-    const quote = [...new Set(evidence as number[])].map(index => `> ${lines[index - 1].trim().slice(0, 180)}`).join('\n');
+    const quote = [...new Set(evidence as number[])].map(index => `> ${lines[index - 1].trim().slice(0, 180)}`).join('\n>\n');
     const translated = bilingual ? `\n\n${paragraphs(requiredText(english))}` : '';
     const content = dialogue ? dialogueMarkdown(turns) : paragraphs(requiredText(body));
     const chapter = oneLine(requiredText(heading));
