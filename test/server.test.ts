@@ -53,7 +53,9 @@ test('keeps native provider captions as timestamped lines for article evidence',
       { text: '  ', offset: 64_000 },
     ], lang: 'zh' });
   });
-  const result = await getTranscript('AAAAAAAAAAA', { SUPADATA_API_KEY: 'test-provider' }, signal);
+  const proxy = t.mock.fn(async () => { throw new Error('The native transcript already succeeded'); });
+  const result = await getTranscript('AAAAAAAAAAA', { SUPADATA_API_KEY: 'test-provider' }, signal, { proxy });
+  assert.equal(proxy.mock.callCount(), 0);
   assert.equal(result.source, 'supadata');
   assert.equal(result.transcript, '[0:00] 原有 字幕\n[1:02] 第二句');
   await assert.rejects(getTranscript(sampleId, captionEnv, signal), /无法取得.*原字幕/);
@@ -116,8 +118,9 @@ test('retries the video page and original subtitle track through Webshare after 
   const player = { videoDetails: { title: 'Video' }, captions: { playerCaptionsTracklistRenderer: {
     captionTracks: [{ baseUrl: 'https://www.youtube.com/api/timedtext?lang=en', languageCode: 'en' }],
   } } };
-  const direct = t.mock.method(globalThis, 'fetch', async () =>
-    new Response('<script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}};</script>'));
+  const direct = t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) =>
+    new URL(String(input)).hostname === 'api.supadata.ai' ? new Response(null, { status: 206 })
+      : new Response('<script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}};</script>'));
   const proxy = t.mock.fn(async (url: URL) => {
     if (url.pathname === '/watch') {
       assert.equal(url.searchParams.get('v'), id);
@@ -128,12 +131,13 @@ test('retries the video page and original subtitle track through Webshare after 
     return Response.json({ events: [{ segs: [{ utf8: '原字幕' }] }] });
   });
   const messages: string[] = [];
-  const result = await getTranscript(id, captionEnv, signal, { proxy, status: message => messages.push(message) });
-  assert.equal(direct.mock.callCount(), 1);
+  const result = await getTranscript(id, { SUPADATA_API_KEY: 'test-provider' }, signal, { proxy, status: message => messages.push(message) });
+  assert.equal(direct.mock.callCount(), 2);
   assert.equal(proxy.mock.callCount(), 2);
   assert.equal(result.source, 'webshare');
   assert.equal(result.transcript, '原字幕');
-  assert.match(messages[0], /Webshare/);
+  assert.match(messages[0], /Supadata/);
+  assert.match(messages[1], /Webshare/);
 });
 
 test('skips Webshare for private videos with no public verification prompt', async t => {

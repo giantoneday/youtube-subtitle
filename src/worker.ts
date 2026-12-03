@@ -4,7 +4,6 @@ import { addYoutubeTitle, parseCaptionExport } from './server/caption-export.ts'
 import { articleDeltas, hasModelKey, type GeminiEnv } from './server/gemini.ts';
 import { ArticleRun } from './server/run.ts';
 import { CaptionsUnavailable, getTranscript, type Transcript, type TranscriptEnv } from './server/subtitles.ts';
-import { fetchYoutubeViaWebshare } from './server/webshare.ts';
 
 export { ArticleRun };
 
@@ -63,14 +62,23 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
         let article = '';
         const runId = crypto.randomUUID();
         const providers = new Set<ArticleProvider>();
-        const saveArticle = (sourceContext: { video: Video; transcript: string }) =>
-          env.RUNS.getByName(runId).save({ ...sourceContext, article });
+        let savedLength = 0;
+        let completedSections = 0;
+        const saveArticle = async (sourceContext: { video: Video; transcript: string }) => {
+          const run = env.RUNS.getByName(runId);
+          if (!savedLength) await run.save({ ...sourceContext, article });
+          else if (article.length > savedLength) await run.appendArticle(savedLength, article.slice(savedLength));
+          savedLength = article.length;
+        };
         try {
           send({ type: 'status', message: preview ? '正在打开示例' : '正在读取视频字幕' });
           const proxyUrl = env.WEBSHARE_PROXY_URL;
           const captions = preview ? { ...sample, source: 'preview' as const }
             : imported ?? await getTranscript(id, env, signal, {
-                  proxy: proxyUrl ? (url, deadline) => fetchYoutubeViaWebshare(url, proxyUrl, deadline) : undefined,
+                  proxy: proxyUrl ? async (url, deadline) => {
+                    const { fetchYoutubeViaWebshare } = await import('./server/webshare.ts');
+                    return fetchYoutubeViaWebshare(url, proxyUrl, deadline);
+                  } : undefined,
                   status: message => send({ type: 'status', message }),
                 });
           const source = captions.source === 'imported' || captions.source === 'supadata'
@@ -98,7 +106,7 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
                 if (completed > 0 && completed < total) {
                   try {
                     await saveArticle({ video, transcript });
-                    send({ type: 'checkpoint', runId, sectionCount: splitArticle(article).sections.length });
+                    send({ type: 'checkpoint', runId, sectionCount: completedSections });
                   } catch {
                     console.warn('could not checkpoint article', { requestId, completed });
                   }
@@ -108,8 +116,10 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
                 if (providers.has(provider)) return;
                 providers.add(provider);
                 send({ type: 'models', providers: [...providers] });
-              });
+              },
+              (input, lines, part) => env.RUNS.getByName(`${runId}:part:${part.number}`).generatePart(input, lines, part));
             for await (const delta of deltas) {
+              if (delta.startsWith('## ')) completedSections++;
               article += delta;
               send({ type: 'text', delta });
             }

@@ -341,7 +341,9 @@ async function* geminiText(response: Response) {
 }
 
 type ArticleInput = { title: string; transcript: string; instructions: string };
-type ArticlePart = { number: number; total: number };
+export type ArticlePart = { number: number; total: number };
+type PartInput = Pick<ArticleInput, 'title' | 'instructions'>;
+type RenderedPart = { deltas: string[]; provider?: ArticleProvider };
 class ArticleFormatError extends Error {}
 class ModelStreamError extends Error {}
 
@@ -619,9 +621,40 @@ async function* articlePartDeltas(
   }
 }
 
+export async function renderArticlePart(
+  env: GeminiEnv, input: PartInput, lines: string[], part: ArticlePart, signal: AbortSignal,
+  attempt = 0, correction?: string,
+): Promise<RenderedPart> {
+  const deltas: string[] = [];
+  let provider: ArticleProvider | undefined;
+  const preferDeepSeek = prefersDeepSeek(env);
+  const canFallBackToGemini = preferDeepSeek && Boolean(env.GEMINI_API_KEY?.trim());
+  const switchedProvider = canFallBackToGemini && attempt >= 2;
+  const buffered = switchedProvider && attempt === 3;
+  let modelEnv = switchedProvider ? { ...env, MODEL_PROVIDER: 'gemini' as const, DEEPSEEK_API_KEY: undefined } : env;
+  const retryGemini = switchedProvider ? attempt === 3 : !preferDeepSeek && attempt > 0;
+  if (retryGemini && modelEnv.GEMINI_FALLBACK_MODEL && modelEnv.GEMINI_FALLBACK_MODEL !== modelEnv.GEMINI_MODEL) {
+    modelEnv = { ...modelEnv, GEMINI_MODEL: modelEnv.GEMINI_FALLBACK_MODEL, GEMINI_FALLBACK_MODEL: modelEnv.GEMINI_MODEL };
+  }
+  try {
+    for await (const delta of articlePartDeltas(modelEnv, { ...input, transcript: '' }, lines, signal, part, correction, value => {
+      provider = value;
+    }, buffered)) deltas.push(delta);
+    return { deltas, provider };
+  } catch (error) {
+    signal.throwIfAborted();
+    if (attempt < (canFallBackToGemini ? 3 : 1) && (error instanceof ArticleFormatError || error instanceof ModelStreamError)) {
+      console.info('Retrying unfinished article part', { part: part.number, reason: error.message, attempt: attempt + 1 });
+      return renderArticlePart(env, input, lines, part, signal, attempt + 1, error.message);
+    }
+    throw new Error(`第 ${part.number}/${part.total} 段未完成：${error instanceof Error ? error.message : '请重试。'}`);
+  }
+}
+
 export async function* articleDeltas(
   env: GeminiEnv, data: ArticleInput, signal: AbortSignal, onPart?: (part: ArticlePart) => void,
   onProgress?: (completed: number, total: number) => void | Promise<void>, onProvider?: (provider: ArticleProvider) => void,
+  render?: (input: PartInput, lines: string[], part: ArticlePart) => Promise<RenderedPart>,
 ) {
   const lines = data.transcript.split(/\r?\n/).filter(line => line.trim());
   const parts = limitedCoverageRequest.test(data.instructions) ? [lines] : articleParts(lines, data.transcript.length);
@@ -648,42 +681,20 @@ export async function* articleDeltas(
   const abort = new AbortController();
   const partSignal = AbortSignal.any([signal, abort.signal]);
   const concurrency = 2;
-  async function renderPart(lines: string[], part: ArticlePart, attempt = 0, correction?: string)
-    : Promise<{ deltas: string[]; provider?: ArticleProvider }> {
-    const deltas: string[] = [];
-    let provider: ArticleProvider | undefined;
-    const switchedProvider = canFallBackToGemini && attempt >= 2;
-    const buffered = switchedProvider && attempt === 3;
-    let modelEnv = switchedProvider ? geminiOnly : env;
-    const retryGemini = switchedProvider ? attempt === 3 : !prefersDeepSeek(env) && attempt > 0;
-    if (retryGemini && modelEnv.GEMINI_FALLBACK_MODEL && modelEnv.GEMINI_FALLBACK_MODEL !== modelEnv.GEMINI_MODEL) {
-      modelEnv = { ...modelEnv, GEMINI_MODEL: modelEnv.GEMINI_FALLBACK_MODEL, GEMINI_FALLBACK_MODEL: modelEnv.GEMINI_MODEL };
-    }
-    try {
-      for await (const delta of articlePartDeltas(modelEnv, data, lines, partSignal, part, correction, value => {
-        provider = value;
-      }, buffered)) deltas.push(delta);
-      return { deltas, provider };
-    } catch (error) {
-      partSignal.throwIfAborted();
-      if (attempt < (canFallBackToGemini ? 3 : 1) && (error instanceof ArticleFormatError || error instanceof ModelStreamError)) {
-        console.info('Retrying unfinished article part', { part: part.number, reason: error.message, attempt: attempt + 1 });
-        return renderPart(lines, part, attempt + 1, error.message);
-      }
-      throw new Error(`第 ${part.number}/${part.total} 段未完成：${error instanceof Error ? error.message : '请重试。'}`);
-    }
-  }
+  const input = { title: data.title, instructions: data.instructions };
   try {
     for (let start = 0; start < parts.length; start += concurrency) {
       const batch = parts.slice(start, start + concurrency).map((lines, offset) => {
         const part = { number: start + offset + 1, total: parts.length };
         // Attach a rejection handler right away. The stream consumes results in source order.
-        const result = renderPart(lines, part).catch((error: unknown) => ({ error }));
+        const work = render ? render(input, lines, part) : renderArticlePart(env, input, lines, part, partSignal);
+        const result = work.catch((error: unknown) => ({ error }));
         return { part, result };
       });
       for (const { part, result } of batch) {
         onPart?.(part);
         const outcome = await result;
+        partSignal.throwIfAborted();
         if ('error' in outcome) throw outcome.error;
         if (outcome.provider) onProvider?.(outcome.provider);
         yield* outcome.deltas;

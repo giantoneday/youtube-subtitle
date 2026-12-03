@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers';
 import { retryable } from 'cloudflare:durable-objects';
 import { splitArticle, type Summary, type Video } from '../shared.ts';
 import { previewSummaries } from './demo.ts';
-import { summarize, type GeminiEnv } from './gemini.ts';
+import { renderArticlePart, summarize, type ArticlePart, type GeminiEnv } from './gemini.ts';
 
 const runLifetime = 24 * 60 * 60 * 1000;
 type Context = { video: Video; transcript: string; article: string };
@@ -10,6 +10,19 @@ type SummaryResult = { summary: Summary } | { error: string; status: number };
 
 export class ArticleRun extends DurableObject<GeminiEnv> {
   private readonly pending = new Map<string, Promise<Summary>>();
+
+  async generatePart(input: { title: string; instructions: string }, lines: string[], part: ArticlePart) {
+    return renderArticlePart(this.env, input, lines, part, AbortSignal.timeout(90_000));
+  }
+
+  async appendArticle(offset: number, delta: string) {
+    await this.ctx.storage.transaction(async storage => {
+      const current = await storage.get<string>('liveArticle') ?? (await storage.get<Context>('context'))?.article;
+      if (current === undefined || current.length < offset) throw new Error('找不到上一次保存的章节。');
+      if (current.length === offset) await storage.put('liveArticle', current + delta);
+      else if (current.slice(offset, offset + delta.length) !== delta) throw new Error('已保存的章节与当前进度不一致。');
+    });
+  }
 
   async save(context: Context) {
     const expiresAt = Date.now() + runLifetime;
@@ -58,3 +71,4 @@ export class ArticleRun extends DurableObject<GeminiEnv> {
 }
 
 retryable(ArticleRun.prototype.save);
+retryable(ArticleRun.prototype.appendArticle);

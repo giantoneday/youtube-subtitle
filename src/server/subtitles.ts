@@ -133,6 +133,12 @@ export async function getTranscript(
   const direct = await youtube(id, 'youtube', directFetch, AbortSignal.any([signal, AbortSignal.timeout(10_000)])).catch(() => undefined);
   signal.throwIfAborted();
   if (direct?.transcript) return direct.transcript;
+  if (env.SUPADATA_API_KEY) {
+    options.status?.('正在通过 Supadata 查找原字幕');
+    const fallback = await supadata(id, env.SUPADATA_API_KEY, AbortSignal.any([signal, AbortSignal.timeout(12_000)])).catch(() => undefined);
+    signal.throwIfAborted();
+    if (fallback) return fallback;
+  }
   if (options.proxy) console.info('Webshare fallback check', direct?.detail ?? 'direct request failed',
     { challenged: direct?.challenged === true, emptyTrack: direct?.emptyTrack === true });
   if (options.proxy && (direct?.challenged || direct?.emptyTrack)) {
@@ -148,11 +154,6 @@ export async function getTranscript(
     options.status?.(proxied?.challenged
       ? 'Webshare 出口仍遇到 YouTube 验证，正在查找备用来源'
       : 'Webshare 未取得原字幕，正在查找备用来源');
-  }
-  if (env.SUPADATA_API_KEY) {
-    const fallback = await supadata(id, env.SUPADATA_API_KEY, AbortSignal.any([signal, AbortSignal.timeout(12_000)])).catch(() => undefined);
-    signal.throwIfAborted();
-    if (fallback) return fallback;
   }
   throw new CaptionsUnavailable('暂时无法取得这支视频的 YouTube 原字幕。可以导入该视频的转录 TXT 后继续。');
 }

@@ -9,7 +9,7 @@
 
 ## 实现摘要
 
-- **获取和处理字幕**。Worker 解析视频 ID，读取 YouTube 字幕轨，优先人工字幕，并清理空行和相邻重复内容，保留时间戳。直连受限时按配置尝试 Webshare 和 Supadata 原字幕。自动获取失败时，可以导入带同一视频 ID 的字幕 TXT。
+- **获取和处理字幕**。Worker 解析视频 ID，读取 YouTube 字幕轨，优先人工字幕，并清理空行和相邻重复内容，保留时间戳。直连失败后优先尝试 Supadata 原字幕，遇到验证、限流或字幕轨为空时还可通过 Webshare 重试。自动获取失败时，可以导入带同一视频 ID 的字幕 TXT。
 - **调用模型并流式展示**。Worker 优先使用 DeepSeek 的流式接口，必要时调用 Gemini 的 `streamGenerateContent`。Worker 解析 SSE，将完整章节转为 NDJSON 发送给浏览器。长视频按字幕顺序分段输出，每段通过引用校验后显示。
 - **应用用户的生成要求**。默认生成简体中文对话稿。用户可指定受众、语言、文风和重点，例如「面向儿童，逐节提供中英双语」。长视频各段沿用同一份生成要求，章节引用对应本次取得的字幕。
 - **生成章节级 5W1H**。文章完成后，Worker 将文章和字幕保存到 SQLite Durable Object。读者展开某个章节时，服务端结合完整字幕和指定章节生成六项总结，再按章节缓存结果。
@@ -54,7 +54,7 @@ npx wrangler secret put DEEPSEEK_API_KEY
 
 使用 Webshare 的 Rotating Proxy Endpoint。部署后运行 `npx wrangler secret put WEBSHARE_PROXY_URL`，在提示中输入 Webshare 给出的 HTTP 代理 URL，例如 `http://USERNAME-rotate:PASSWORD@p.webshare.io:80/`。本地调试可把该值填入 `.dev.vars`。
 
-直连收到 YouTube 真人验证、验证页跳转、HTTP 429，或 YouTube 已列出字幕轨但下载时返回空内容时，Worker 会通过 Webshare 重试一次。Worker 连接到 Webshare 后建立 HTTPS 隧道，仅用于读取 YouTube 视频页和原字幕轨。页面在取到字幕时显示「原字幕（Webshare）」。如果代理出口也取不到原字幕，应用继续使用后续来源。
+直连收到 YouTube 真人验证、验证页跳转、HTTP 429，或 YouTube 已列出字幕轨但下载时返回空内容时，Worker 会先尝试已配置的 Supadata。仍取不到原字幕时，通过 Webshare 重试一次。Worker 连接到 Webshare 后建立 HTTPS 隧道，仅用于读取 YouTube 视频页和原字幕轨。页面在取到字幕时显示「原字幕（Webshare）」。
 
 ## 导入原字幕
 
@@ -75,7 +75,7 @@ Captions: auto-generated
 
 ## 整体架构
 
-网页和 API 由同一个 Cloudflare Worker 部署提供。静态资源负责页面展示和交互，Worker API 编排字幕获取、模型调用和流式响应。每次成功生成对应一个 SQLite Durable Object，用于保存正文、字幕和章节总结。
+网页和 API 由同一个 Cloudflare Worker 部署提供。Worker API 编排字幕获取和流式响应。长视频的每段模型调用和正文解析在独立的 Durable Object 调用中执行。每次生成另外使用一个 SQLite Durable Object 保存已完成的正文、字幕和章节总结。
 
 ```mermaid
 flowchart LR
@@ -180,17 +180,17 @@ flowchart TD
     Start["解析 YouTube 视频 ID"] --> Direct["直连视频页，读取字幕轨与 JSON3"]
     Direct --> HasDirect{"取得字幕？"}
     HasDirect -->|是| Ready["返回清洗后的文本与来源"]
-    HasDirect -->|否| ProxyOK{"已配置 Webshare 且遇到验证、限流或字幕轨为空？"}
-    ProxyOK -->|是| Proxy["通过 Webshare 重试一次原字幕"]
-    Proxy --> HasProxy{"取得字幕？"}
-    HasProxy -->|是| Ready
-    HasProxy -->|否| SupaOK{"已配置 Supadata？"}
-    ProxyOK -->|否| SupaOK
+    HasDirect -->|否| SupaOK{"已配置 Supadata？"}
     SupaOK -->|是| Supa["尝试 Supadata 原字幕"]
     Supa --> HasSupa{"取得字幕？"}
     HasSupa -->|是| Ready
-    HasSupa -->|否| Error["提示导入该视频的原字幕 TXT"]
-    SupaOK -->|否| Error
+    HasSupa -->|否| ProxyOK{"已配置 Webshare 且遇到验证、限流或字幕轨为空？"}
+    SupaOK -->|否| ProxyOK
+    ProxyOK -->|是| Proxy["通过 Webshare 重试一次原字幕"]
+    Proxy --> HasProxy{"取得字幕？"}
+    HasProxy -->|是| Ready
+    HasProxy -->|否| Error["提示导入该视频的原字幕 TXT"]
+    ProxyOK -->|否| Error
 ```
 
 ## 实现
