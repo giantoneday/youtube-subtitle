@@ -33,6 +33,9 @@ const tocHeading = document.getElementById('toc-heading');
 const tocList = element('toc-list');
 const watch = element<HTMLAnchorElement>('watch');
 const source = element('source');
+const generationModel = element('generation-model');
+const generationProgress = element<HTMLProgressElement>('generation-progress');
+const progressLabel = element('progress-label');
 
 type SectionView = {
   heading: HTMLElement;
@@ -40,6 +43,7 @@ type SectionView = {
   body: HTMLElement;
   markdown?: string;
   summary?: Summary;
+  loading?: boolean;
   button: HTMLButtonElement;
 };
 
@@ -47,6 +51,7 @@ const sectionViews: SectionView[] = [];
 let article = '';
 let previousIntro: string | undefined;
 let runId = '';
+let readySections = 0;
 let active: AbortController | undefined;
 let revision = 0;
 let frame = 0;
@@ -110,6 +115,7 @@ function addSection(id: string): SectionView {
     if (summary.hidden || view.summary || !runId) return;
 
     const current = revision;
+    view.loading = true;
     button.disabled = true;
     summary.setAttribute('aria-busy', 'true');
     summary.textContent = '正在生成本节总结…';
@@ -144,6 +150,7 @@ function addSection(id: string): SectionView {
       summary.after(message);
     } finally {
       if (current === revision) {
+        view.loading = false;
         button.disabled = false;
         summary.removeAttribute('aria-busy');
         if (view.summary) section.querySelector('.section-error')?.remove();
@@ -166,7 +173,8 @@ function paint() {
     view.heading.textContent = section.title;
     view.link.textContent = section.title;
     view.button.setAttribute('aria-label', `${section.title}的 5W1H 总结`);
-    view.button.disabled = !runId;
+    view.button.disabled = view.loading || index >= readySections;
+    view.button.title = index < readySections ? '' : active ? '章节保存后即可查看总结' : '章节总结暂不可用';
     if (view.markdown !== section.body) {
       renderMarkdown(view.body, section.body);
       view.markdown = section.body;
@@ -227,6 +235,8 @@ async function generate(isPreview: boolean) {
   active = controller;
   revision++;
   runId = '';
+  readySections = 0;
+  let completedArticle = false;
   article = '';
   previousIntro = undefined;
   sectionViews.length = 0;
@@ -236,11 +246,17 @@ async function generate(isPreview: boolean) {
   toc.hidden = true;
   result.hidden = true;
   articleResult.hidden = true;
+  generationModel.hidden = true;
+  generationModel.textContent = '';
+  generationProgress.removeAttribute('value');
+  generationProgress.removeAttribute('max');
+  progressLabel.textContent = '正在生成正文与目录';
   captionPanel.hidden = true;
   captionText.textContent = '';
   clearDownload(captionDownload);
   if (articleDownload) {
     clearDownload(articleDownload);
+    articleDownload.textContent = '下载全部章节';
     articleDownload.hidden = true;
   }
   error.hidden = true;
@@ -286,6 +302,27 @@ async function generate(isPreview: boolean) {
         case 'captions':
           if (video) showCaptions(video, event.transcript);
           break;
+        case 'models':
+          generationModel.textContent = `由 ${event.providers.join(' 与 ')} 生成`;
+          generationModel.hidden = !event.providers.length;
+          break;
+        case 'progress':
+          if (event.total > 1) {
+            generationProgress.max = event.total;
+            generationProgress.value = event.completed;
+            progressLabel.textContent = `正文与目录 · 已完成 ${event.completed}/${event.total} 段`;
+          }
+          break;
+        case 'checkpoint':
+          runId = event.runId;
+          readySections = event.sectionCount;
+          if (articleDownload) articleDownload.textContent = '下载已完成章节';
+          cancelAnimationFrame(frame);
+          paint();
+          updateArticleDownload();
+          break;
+        case 'heartbeat':
+          break;
         case 'text':
           if (!article) {
             articleResult.hidden = false;
@@ -295,12 +332,24 @@ async function generate(isPreview: boolean) {
           if (!frame) frame = requestAnimationFrame(paint);
           break;
         case 'done':
+        case 'partial':
           runId = event.runId;
-          status.textContent = `${isPreview ? '示例已就绪' : '生成完成'} · ${event.sectionCount} 个章节`;
+          readySections = event.sectionCount;
+          if (event.type === 'done') {
+            completedArticle = true;
+            if (articleDownload) articleDownload.textContent = '下载全部章节';
+            status.textContent = `${isPreview ? '示例已就绪' : '生成完成'} · ${event.sectionCount} 个章节`;
+            generationProgress.value = generationProgress.max;
+            progressLabel.textContent = `目录已就绪 · ${event.sectionCount} 章`;
+          } else {
+            if (articleDownload) articleDownload.textContent = '下载已完成章节';
+            progressLabel.textContent = `生成中断 · 已保存 ${event.sectionCount} 章，可查看 5W1H`;
+          }
           cancelAnimationFrame(frame);
           paint();
           updateArticleDownload();
-          return;
+          if (event.type === 'done') return;
+          break;
         case 'error':
           if (event.code === 'CAPTIONS_UNAVAILABLE') captionImport.open = true;
           throw new Error(event.message);
@@ -328,8 +377,13 @@ async function generate(isPreview: boolean) {
   } finally {
     cancelAnimationFrame(frame);
     frame = 0;
-    if (article && !runId) paint();
     active = undefined;
+    if (article && !completedArticle) paint();
+    if (!completedArticle) {
+      const state = controller.signal.aborted ? '生成已停止' : '生成已中断';
+      progressLabel.textContent = readySections ? `${state} · 已保存 ${readySections} 章，可查看 5W1H` : state;
+      if (!generationProgress.hasAttribute('value')) generationProgress.value = 0;
+    }
     setBusy(false);
   }
 }

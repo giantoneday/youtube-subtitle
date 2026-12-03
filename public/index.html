@@ -60,7 +60,11 @@
       </div>
     </section>
     <section id="result" aria-label="生成结果" hidden>
-      <div class="result-meta"><span id="source"></span><div class="result-controls"><button class="secondary" id="result-cancel" type="button" hidden>停止生成</button><a class="secondary export-link" id="article-download" download hidden title="下载 Markdown，包含所有章节和已生成的 5W1H">下载全部章节</a><a id="watch" target="_blank" rel="noopener noreferrer">打开原视频</a></div></div>
+      <div class="result-meta"><div class="result-source"><span id="source"></span><span id="generation-model" hidden></span></div><div class="result-controls"><button class="secondary" id="result-cancel" type="button" hidden>停止生成</button><a class="secondary export-link" id="article-download" download hidden title="下载 Markdown，包含章节和已生成的 5W1H">下载全部章节</a><a id="watch" target="_blank" rel="noopener noreferrer">打开原视频</a></div></div>
+      <div class="generation-progress">
+        <p id="progress-label" role="status">正在生成正文与目录</p>
+        <progress id="generation-progress" aria-label="文章与目录生成进度"></progress>
+      </div>
       <p class="error" id="result-error" hidden></p>
       <section class="caption-panel" id="caption-panel" aria-labelledby="caption-heading" hidden>
         <div class="caption-panel-header">
@@ -79,6 +83,6 @@
       </div>
     </section>
   </main>
-  <footer class="shell site-footer"><span>字幕文摘</span><span>由 Gemini 生成 · 内容以原视频为准</span></footer>
+  <footer class="shell site-footer"><span>字幕文摘</span><span>内容以原视频为准</span></footer>
 </body>
 </html>

@@ -94,6 +94,11 @@ textarea { padding: 12px 14px; resize: vertical; min-height: 84px; line-height: 
 .caption-panel h2 { font-size: 1.05rem; margin: 0; }
 .caption-panel-header p { color: var(--dim); font-size: .83rem; margin: 4px 0 0; }
 .export-link { text-decoration: none; }
+.result-source { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+#generation-model { color: var(--accent-dark); font-weight: 700; }
+.generation-progress { margin: 0 0 16px; padding: 11px 14px; border: 1px solid var(--line); border-radius: 12px; background: #f8f6ff; }
+.generation-progress p { color: var(--dim); margin: 0 0 6px; font-size: .85rem; }
+.generation-progress progress { display: block; width: 100%; height: 7px; accent-color: var(--accent); }
 .caption-panel pre { max-height: min(42vh, 300px); overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0 0; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: #f8f8fc; font: inherit; font-size: .9rem; line-height: 1.65; }
 .result-grid { display: grid; grid-template-columns: 182px minmax(0, 1fr); gap: 20px; align-items: start; }
 .result-grid:has(aside[hidden]) { grid-template-columns: minmax(0, 1fr); }

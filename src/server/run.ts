@@ -14,7 +14,10 @@ export class ArticleRun extends DurableObject<GeminiEnv> {
   async save(context: Context) {
     const expiresAt = Date.now() + runLifetime;
     await this.ctx.storage.transaction(async storage => {
-      if (await storage.get('context')) return;
+      if (await storage.get('context')) {
+        await storage.put('liveArticle', context.article);
+        return;
+      }
       await storage.put('context', { ...context, expiresAt });
       await storage.setAlarm(expiresAt);
     });
@@ -24,7 +27,8 @@ export class ArticleRun extends DurableObject<GeminiEnv> {
     const storage = this.ctx.storage;
     const context = await storage.get<Context & { expiresAt: number }>('context');
     if (!context || context.expiresAt <= Date.now()) return { error: '本次生成记录已过期，请重新生成文章。', status: 404 };
-    const section = splitArticle(context.article).sections.find(item => item.id === sectionId);
+    const article = await storage.get<string>('liveArticle') ?? context.article;
+    const section = splitArticle(article).sections.find(item => item.id === sectionId);
     if (!section) return { error: '找不到这个章节。', status: 404 };
 
     const key = `summary:${sectionId}`;
@@ -37,7 +41,7 @@ export class ArticleRun extends DurableObject<GeminiEnv> {
       request = (async () => {
         const summary = await summarize(this.env, {
           transcript: context.transcript,
-          article: context.article,
+          article,
           section,
         });
         if (context.expiresAt > Date.now()) await storage.put(key, summary);

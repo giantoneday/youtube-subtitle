@@ -10,6 +10,7 @@ export const summaryFields = [
 ] as const;
 
 export type Summary = Record<(typeof summaryFields)[number][0], string>;
+export type ArticleProvider = 'DeepSeek' | 'Gemini';
 export type Video = {
   id: string;
   title: string;
@@ -21,8 +22,13 @@ export type ArticleEvent =
   | { type: 'status'; message: string }
   | { type: 'source'; video: Video }
   | { type: 'captions'; transcript: string }
+  | { type: 'models'; providers: ArticleProvider[] }
+  | { type: 'progress'; completed: number; total: number }
+  | { type: 'heartbeat' }
+  | { type: 'checkpoint'; runId: string; sectionCount: number }
   | { type: 'text'; delta: string }
   | { type: 'done'; runId: string; sectionCount: number }
+  | { type: 'partial'; runId: string; sectionCount: number }
   | { type: 'error'; message: string; code?: 'CAPTIONS_UNAVAILABLE' };
 
 export function formatCaptionExport(video: Pick<Video, 'id' | 'language'>, transcript: string) {

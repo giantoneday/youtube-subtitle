@@ -235,13 +235,60 @@ function mockDialoguePart(
 test('streams long dialogue in subtitle order and retries a part that omits its tail', async t => {
   const attempts = mockDialoguePart(t, (start, attempt) => start !== 26 || attempt === 2);
   const progress: number[] = [];
+  const completed: number[] = [];
+  const providers: string[] = [];
   let article = '';
-  for await (const delta of articleDeltas(env, longDialogue, signal, part => progress.push(part.number))) article += delta;
+  for await (const delta of articleDeltas(env, longDialogue, signal, part => progress.push(part.number),
+    count => { completed.push(count); }, provider => providers.push(provider))) article += delta;
   assert.deepEqual(progress, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(completed, [0, 1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(providers, Array(6).fill('Gemini'));
   assert.deepEqual(splitArticle(article).sections.map(section => section.title), [0, 6, 11, 16, 21, 26].map(minute => `第 ${minute} 分钟开始`));
   assert.equal(article.match(/^# /gm)?.length, 1);
   assert.match(article, /\[31:00\] 第 31 分钟的访谈内容/);
   assert.equal(attempts.get(26), 2);
+});
+
+test('preserves a literal newline split across model chunks inside a JSON string', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(sse([
+    { content: { parts: [{ text: '{"title":"标题","intro":"导语","sections":[{"heading":"一节","body":"第一行' }] } },
+    { content: { parts: [{ text: '\n第二行","english":"Source.","evidence":[1]}]}' }] }, finishReason: 'STOP' },
+  ])));
+  let article = '';
+  for await (const delta of articleDeltas(env, articleInput, signal)) article += delta;
+  assert.match(article, /第一行\n第二行/);
+});
+
+test('an interrupted long segment uses buffered Gemini on the final fallback', async t => {
+  const routes: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const deepseek = url.startsWith('https://api.deepseek.com/');
+    const buffered = url.endsWith(':generateContent');
+    const payload = JSON.parse(String(init.body));
+    const input = JSON.parse(deepseek ? payload.messages[1].content : payload.contents[0].parts[0].text);
+    const lines = input.transcript.split('\n');
+    const start = Number(/^1\. \[(\d+):\d{2}\]/.exec(lines[0])?.[1]);
+    const text = JSON.stringify({
+      ...(start === 0 ? { title: '访谈标题' } : {}),
+      sections: [{ heading: `第 ${start} 分钟开始`, turns: [{ topic: '讨论', speaker: '讲述者', body: '正文。' }], evidence: [1, lines.length] }],
+    });
+    const candidate = { content: { parts: [{ text }] }, finishReason: 'STOP' };
+    if (start === 6) {
+      routes.push(deepseek ? 'DeepSeek' : buffered ? 'Gemini JSON' : 'Gemini SSE');
+      if (!buffered) return new Response('data: {"error":{"code":503}}\n\n');
+    }
+    if (deepseek) return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: 'stop' }] })}\n\n`);
+    return buffered ? Response.json({ candidates: [candidate] }) : new Response(sse([candidate]));
+  });
+  let article = '';
+  const providers: string[] = [];
+  const configured = { ...env, MODEL_PROVIDER: 'deepseek' as const, DEEPSEEK_API_KEY: 'fixture-key' };
+  for await (const delta of articleDeltas(configured, longDialogue, signal, undefined, undefined, provider => providers.push(provider))) {
+    article += delta;
+  }
+  assert.deepEqual(routes, ['DeepSeek', 'DeepSeek', 'Gemini SSE', 'Gemini JSON']);
+  assert.deepEqual(providers, ['DeepSeek', 'Gemini', 'DeepSeek', 'DeepSeek', 'DeepSeek', 'DeepSeek']);
+  assert.equal(splitArticle(article).sections.length, 6);
 });
 
 test('retries an interrupted Gemini segment without duplicating its buffered chapter', async t => {

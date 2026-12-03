@@ -1,6 +1,6 @@
 import { JSONParser } from '@streamparser/json';
 import { setTimeout as delay } from 'node:timers/promises';
-import { summaryFields, textLines, type Summary } from '../shared.ts';
+import { summaryFields, textLines, type ArticleProvider, type Summary } from '../shared.ts';
 
 export type GeminiEnv = {
   GEMINI_API_KEY?: string;
@@ -23,7 +23,7 @@ type OutputSchema = {
   items?: OutputSchema;
 };
 
-type ModelOutput = { response: Response } | { json: string } | { chunks: AsyncIterable<string> };
+type ModelOutput = ({ response: Response } | { json: string } | { chunks: AsyncIterable<string> }) & { provider: ArticleProvider };
 
 function outputExample(schema: OutputSchema | undefined): unknown {
   if (!schema) return undefined;
@@ -178,10 +178,10 @@ async function callModel(
     console.info('Using DeepSeek as primary model', { model: deepSeekModel, part: part?.number, stream });
     try {
       if (stream) {
-        return { chunks: deepseekText(await requestDeepSeek(configuredDeepSeekKey, deepSeekModel, instruction, input,
+        return { provider: 'DeepSeek', chunks: deepseekText(await requestDeepSeek(configuredDeepSeekKey, deepSeekModel, instruction, input,
           generationConfig, deepSeekSignal, true)) };
       }
-      return { json: await deepseekJson(configuredDeepSeekKey, deepSeekModel, instruction, input, generationConfig, deepSeekSignal) };
+      return { provider: 'DeepSeek', json: await deepseekJson(configuredDeepSeekKey, deepSeekModel, instruction, input, generationConfig, deepSeekSignal) };
     } catch (error) {
       signal.throwIfAborted();
       if (!key) throw error;
@@ -247,7 +247,7 @@ async function callModel(
     const fallback = deepSeekModel;
     console.info('DeepSeek model fallback', { from: model, to: fallback, status: response?.status, part: part?.number });
     try {
-      return { json: await deepseekJson(deepseekKey, fallback, instruction, input, generationConfig, signal) };
+      return { provider: 'DeepSeek', json: await deepseekJson(deepseekKey, fallback, instruction, input, generationConfig, signal) };
     } catch (error) {
       signal.throwIfAborted();
       deepseekFailure = error instanceof Error ? error.message : 'DeepSeek 请求失败。';
@@ -271,11 +271,21 @@ async function callModel(
     if (response.status === 503) throw new Error('Gemini 服务过载，本段重试后仍未成功，请稍后再试。');
     throw new Error('Gemini 暂时无法处理请求，请稍后再试。');
   }
-  return { response };
+  return { provider: 'Gemini', response };
 }
 
 function extractText(candidate?: NonNullable<GeminiResult['candidates']>[number]) {
   return candidate?.content?.parts?.filter(part => !part.thought).map(part => part.text ?? '').join('') ?? '';
+}
+
+async function geminiJson(response: Response) {
+  const result = await response.json<GeminiResult>();
+  const candidate = result.candidates?.[0];
+  const text = extractText(candidate);
+  if (candidate?.finishReason !== 'STOP' || !text.trim()) {
+    throw new ModelStreamError('Gemini 未返回完整的生成内容。');
+  }
+  return text;
 }
 
 function structuredOutput(keys: readonly string[], maxOutputTokens: number) {
@@ -300,7 +310,12 @@ async function* geminiText(response: Response) {
     const raw = dataLines.join('\n');
     dataLines = [];
     if (raw === '[DONE]') return '';
-    const result = JSON.parse(raw) as GeminiResult;
+    let result: GeminiResult;
+    try {
+      result = JSON.parse(raw) as GeminiResult;
+    } catch {
+      throw new ModelStreamError('Gemini 返回的流式响应格式无效。');
+    }
     if (result.error) {
       console.warn('Gemini reported an error inside its stream');
       throw new ModelStreamError('Gemini 在生成过程中出错，请重试。');
@@ -460,6 +475,7 @@ function dialogueMarkdown(turns: unknown) {
 
 async function* articlePartDeltas(
   env: GeminiEnv, data: ArticleInput, lines: string[], signal: AbortSignal, part?: ArticlePart, correction?: string,
+  onProvider?: (provider: ArticleProvider) => void, buffered = false,
 ) {
   const dialogue = !data.instructions.trim();
   const bilingual = bilingualRequest.test(data.instructions);
@@ -483,8 +499,13 @@ async function* articlePartDeltas(
   }), {
     maxOutputTokens: part ? 4800 : dialogue && maxSections > 1 ? 12_000 : 6500,
     responseMimeType: 'application/json', responseSchema: articleSchema(bilingual, maxSections, dialogue, part),
-  }, signal, true, part);
+  }, signal, !buffered, part);
   const parser = new JSONParser({ paths: ['$.title', '$.intro', '$.sections.*'], keepStack: false });
+  parser.onError = error => {
+    if (error instanceof ArticleFormatError) throw error;
+    console.warn('Invalid article JSON', { provider: output.provider, part: part?.number, error: error.name });
+    throw new ArticleFormatError('模型返回的文章格式无效。');
+  };
   const pending: string[] = [];
   let hasTitle = Boolean(part && part.number > 1);
   let needsChineseTitle = false;
@@ -563,11 +584,33 @@ async function* articlePartDeltas(
       waitingSections.push(value);
     }
   };
-  const chunks = 'chunks' in output ? output.chunks : 'json' in output ? [output.json] : geminiText(output.response);
+  const chunks = 'chunks' in output ? output.chunks : 'json' in output ? [output.json]
+    : buffered ? [await geminiJson(output.response)] : geminiText(output.response);
+  let insideString = false;
+  let escaped = false;
+  let reportedProvider = false;
   for await (const chunk of chunks) {
-    parser.write(chunk);
+    let normalized = '';
+    for (const character of chunk) {
+      if (escaped) {
+        escaped = false;
+      } else if (insideString && character === '\\') {
+        escaped = true;
+      } else if (character === '"') {
+        insideString = !insideString;
+      } else if (insideString && character.charCodeAt(0) < 32) {
+        normalized += JSON.stringify(character).slice(1, -1);
+        continue;
+      }
+      normalized += character;
+    }
+    parser.write(normalized);
     // Until DeepSeek has produced a valid chapter, a fallback can replace its draft without duplicating the title.
-    if (!('chunks' in output) || sectionCount) yield* pending.splice(0);
+    if (pending.length && (!('chunks' in output) || sectionCount)) {
+      if (!reportedProvider) onProvider?.(output.provider);
+      reportedProvider = true;
+      yield* pending.splice(0);
+    }
   }
   if (!parser.isEnded) parser.end();
   if (!hasTitle || !hasIntro || !sectionCount) throw new ArticleFormatError('Gemini 未返回完整的文章结构。');
@@ -578,15 +621,17 @@ async function* articlePartDeltas(
 
 export async function* articleDeltas(
   env: GeminiEnv, data: ArticleInput, signal: AbortSignal, onPart?: (part: ArticlePart) => void,
+  onProgress?: (completed: number, total: number) => void | Promise<void>, onProvider?: (provider: ArticleProvider) => void,
 ) {
   const lines = data.transcript.split(/\r?\n/).filter(line => line.trim());
   const parts = limitedCoverageRequest.test(data.instructions) ? [lines] : articleParts(lines, data.transcript.length);
+  await onProgress?.(0, parts.length);
   const canFallBackToGemini = prefersDeepSeek(env) && Boolean(env.GEMINI_API_KEY?.trim());
   const geminiOnly = { ...env, MODEL_PROVIDER: 'gemini' as const, DEEPSEEK_API_KEY: undefined };
   if (parts.length === 1) {
     let started = false;
     try {
-      for await (const delta of articlePartDeltas(env, data, lines, signal)) {
+      for await (const delta of articlePartDeltas(env, data, lines, signal, undefined, undefined, onProvider)) {
         started = true;
         yield delta;
       }
@@ -594,25 +639,31 @@ export async function* articleDeltas(
       signal.throwIfAborted();
       if (started || !canFallBackToGemini || !(error instanceof ArticleFormatError || error instanceof ModelStreamError)) throw error;
       console.info('Falling back to Gemini before publishing the article');
-      yield* articlePartDeltas(geminiOnly, data, lines, signal);
+      yield* articlePartDeltas(geminiOnly, data, lines, signal, undefined, undefined, onProvider);
     }
+    await onProgress?.(1, 1);
     return;
   }
 
   const abort = new AbortController();
   const partSignal = AbortSignal.any([signal, abort.signal]);
   const concurrency = 2;
-  async function renderPart(lines: string[], part: ArticlePart, attempt = 0, correction?: string): Promise<string[]> {
+  async function renderPart(lines: string[], part: ArticlePart, attempt = 0, correction?: string)
+    : Promise<{ deltas: string[]; provider?: ArticleProvider }> {
     const deltas: string[] = [];
+    let provider: ArticleProvider | undefined;
     const switchedProvider = canFallBackToGemini && attempt >= 2;
+    const buffered = switchedProvider && attempt === 3;
     let modelEnv = switchedProvider ? geminiOnly : env;
     const retryGemini = switchedProvider ? attempt === 3 : !prefersDeepSeek(env) && attempt > 0;
     if (retryGemini && modelEnv.GEMINI_FALLBACK_MODEL && modelEnv.GEMINI_FALLBACK_MODEL !== modelEnv.GEMINI_MODEL) {
       modelEnv = { ...modelEnv, GEMINI_MODEL: modelEnv.GEMINI_FALLBACK_MODEL, GEMINI_FALLBACK_MODEL: modelEnv.GEMINI_MODEL };
     }
     try {
-      for await (const delta of articlePartDeltas(modelEnv, data, lines, partSignal, part, correction)) deltas.push(delta);
-      return deltas;
+      for await (const delta of articlePartDeltas(modelEnv, data, lines, partSignal, part, correction, value => {
+        provider = value;
+      }, buffered)) deltas.push(delta);
+      return { deltas, provider };
     } catch (error) {
       partSignal.throwIfAborted();
       if (attempt < (canFallBackToGemini ? 3 : 1) && (error instanceof ArticleFormatError || error instanceof ModelStreamError)) {
@@ -627,14 +678,16 @@ export async function* articleDeltas(
       const batch = parts.slice(start, start + concurrency).map((lines, offset) => {
         const part = { number: start + offset + 1, total: parts.length };
         // Attach a rejection handler right away. The stream consumes results in source order.
-        const result = renderPart(lines, part).then(deltas => ({ deltas }), error => ({ error }));
+        const result = renderPart(lines, part).catch((error: unknown) => ({ error }));
         return { part, result };
       });
       for (const { part, result } of batch) {
         onPart?.(part);
         const outcome = await result;
         if ('error' in outcome) throw outcome.error;
+        if (outcome.provider) onProvider?.(outcome.provider);
         yield* outcome.deltas;
+        await onProgress?.(part.number, part.total);
       }
     }
   } finally {
@@ -649,10 +702,7 @@ export async function summarize(env: GeminiEnv, data: object): Promise<Summary> 
   if ('json' in output) {
     json = output.json;
   } else if ('response' in output) {
-    const result = await output.response.json<GeminiResult>();
-    const candidate = result.candidates?.[0];
-    if (candidate?.finishReason !== 'STOP') throw new Error('Gemini 未能完成总结，请重试。');
-    json = extractText(candidate);
+    json = await geminiJson(output.response);
   } else throw new Error('模型未返回完整的章节总结。');
   const parsed = JSON.parse(json) as Partial<Summary>;
   const fields = summaryFields.map(([key]) => {

@@ -1,4 +1,4 @@
-import { maxCaptionCharacters, maxCaptionFileBytes, sampleId, splitArticle, videoId, type ArticleEvent } from './shared.ts';
+import { maxCaptionCharacters, maxCaptionFileBytes, sampleId, splitArticle, videoId, type ArticleEvent, type ArticleProvider, type Video } from './shared.ts';
 import { previewArticle, sample } from './server/demo.ts';
 import { addYoutubeTitle, parseCaptionExport } from './server/caption-export.ts';
 import { articleDeltas, hasModelKey, type GeminiEnv } from './server/gemini.ts';
@@ -51,12 +51,20 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
   const started = Date.now();
   let stage = 'captions';
   let closed = false;
+  let heartbeat: ReturnType<typeof setInterval>;
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       const send = (event: ArticleEvent) => {
         if (!closed) controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'));
       };
+      heartbeat = setInterval(() => send({ type: 'heartbeat' }), 8_000);
       void (async () => {
+        let context: { video: Video; transcript: string } | undefined;
+        let article = '';
+        const runId = crypto.randomUUID();
+        const providers = new Set<ArticleProvider>();
+        const saveArticle = (sourceContext: { video: Video; transcript: string }) =>
+          env.RUNS.getByName(runId).save({ ...sourceContext, article });
         try {
           send({ type: 'status', message: preview ? '正在打开示例' : '正在读取视频字幕' });
           const proxyUrl = env.WEBSHARE_PROXY_URL;
@@ -71,10 +79,10 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
           if (transcript.length > maxCaptionCharacters) throw new Error('字幕超出 35 万字符，请选择较短的视频。');
           console.info('article captions ready', { requestId, source: video.source, ms: Date.now() - started });
           stage = 'article';
+          context = { video, transcript };
           send({ type: 'source', video });
           if (!preview) send({ type: 'captions', transcript });
           send({ type: 'status', message: preview ? '正在呈现示例文章' : '正在生成中文文章' });
-          let article = '';
           if (preview) {
             for (const delta of previewArticle.match(/[\s\S]{1,48}/gu) ?? []) {
               signal.throwIfAborted();
@@ -83,9 +91,24 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
               await new Promise(resolve => setTimeout(resolve, 65));
             }
           } else {
-            const deltas = articleDeltas(env, { title: video.title, transcript, instructions }, signal, ({ number, total }) => {
-              send({ type: 'status', message: `正在整理长视频 · 第 ${number}/${total} 段` });
-            });
+            const deltas = articleDeltas(env, { title: video.title, transcript, instructions }, signal,
+              ({ number, total }) => send({ type: 'status', message: `正在整理长视频 · 第 ${number}/${total} 段` }),
+              async (completed, total) => {
+                send({ type: 'progress', completed, total });
+                if (completed > 0 && completed < total) {
+                  try {
+                    await saveArticle({ video, transcript });
+                    send({ type: 'checkpoint', runId, sectionCount: splitArticle(article).sections.length });
+                  } catch {
+                    console.warn('could not checkpoint article', { requestId, completed });
+                  }
+                }
+              },
+              provider => {
+                if (providers.has(provider)) return;
+                providers.add(provider);
+                send({ type: 'models', providers: [...providers] });
+              });
             for await (const delta of deltas) {
               article += delta;
               send({ type: 'text', delta });
@@ -96,13 +119,24 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
           if (!title || !sections.length || sections.some(section => !section.body.trim())) {
             throw new Error('文章未形成完整章节，请重新生成。');
           }
-          const runId = crypto.randomUUID();
           stage = 'storage';
-          await env.RUNS.getByName(runId).save({ video, transcript, article });
+          await saveArticle(context);
           console.info('article complete', { requestId, sections: sections.length, ms: Date.now() - started });
           send({ type: 'done', runId, sectionCount: sections.length });
         } catch (error) {
           if (!closed) {
+            if (stage === 'article' && context && article) {
+              const partial = splitArticle(article);
+              if (partial.title && partial.sections.length && partial.sections.every(section => section.body.trim())) {
+                try {
+                  await saveArticle(context);
+                  send({ type: 'partial', runId, sectionCount: partial.sections.length });
+                  console.info('partial article saved', { requestId, sections: partial.sections.length });
+                } catch {
+                  console.warn('could not save partial article', { requestId });
+                }
+              }
+            }
             const code = error instanceof CaptionsUnavailable ? 'CAPTIONS_UNAVAILABLE' : undefined;
             const details = error instanceof Error ? error as Error & { retryable?: boolean; overloaded?: boolean } : undefined;
             const internalReference = /^internal error; reference = ([a-z0-9]+)$/i.exec(details?.message ?? '')?.[1];
@@ -117,11 +151,13 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
             send({ type: 'error', message, code });
           }
         } finally {
+          clearInterval(heartbeat);
           if (!closed) controller.close();
         }
       })();
     },
     cancel() {
+      clearInterval(heartbeat);
       closed = true;
       abort.abort();
     },
