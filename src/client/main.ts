@@ -56,7 +56,14 @@ function renderMarkdown(node: HTMLElement, markdown: string) {
     ALLOW_DATA_ATTR: false,
     RETURN_DOM_FRAGMENT: true,
   });
-  if (contents) node.replaceChildren(contents);
+  if (contents) {
+    for (const heading of contents.querySelectorAll('h3')) {
+      const subheading = document.createElement('h4');
+      subheading.append(...heading.childNodes);
+      heading.replaceWith(subheading);
+    }
+    node.replaceChildren(contents);
+  }
 }
 
 function addSection(id: string): SectionView {

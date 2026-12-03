@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { articleDeltas, summarize } from '../src/server/gemini.ts';
 import { parseCaptionExport } from '../src/server/caption-export.ts';
 import { getTranscript } from '../src/server/subtitles.ts';
-import { formatCaptionExport, sampleId } from '../src/shared.ts';
+import { formatCaptionExport, sampleId, splitArticle } from '../src/shared.ts';
 
 const env = { GEMINI_API_KEY: 'test-key', GEMINI_MODEL: 'test-model' };
 const captionEnv = {};
@@ -43,6 +43,7 @@ test('keeps native provider captions as timestamped lines for article evidence',
     assert.equal(url.hostname, 'api.supadata.ai');
     assert.equal(url.searchParams.get('mode'), 'native');
     assert.equal(url.searchParams.get('text'), 'false');
+    assert.equal(url.searchParams.get('lang'), 'en');
     assert.equal(url.searchParams.get('url'), 'https://www.youtube.com/watch?v=AAAAAAAAAAA');
     return Response.json({ content: [
       { text: '原有\n字幕', offset: 0 },
@@ -167,6 +168,32 @@ test('fails closed when YouTube also challenges the Webshare request', async t =
 const articleInput = { title: '视频标题', transcript: '字幕文本', instructions: '面向儿童，中英双语' };
 const sse = (candidates: object[]) =>
   candidates.map(candidate => `data: ${JSON.stringify({ candidates: [candidate] })}`).join('\r\n\r\n');
+
+test('streams default dialogue with subtopics and attributed multi-paragraph turns', async t => {
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const schema = JSON.parse(String(init.body)).generationConfig.responseSchema;
+    assert.ok(schema.properties.sections.items.required.includes('turns'));
+    const result = {
+      title: 'The original English title', intro: '模型意外返回的导语', sections: [{
+        heading: '行业趋势', evidence: [1], turns: [
+          { topic: '收入变化', speaker: '主持人', body: '行业收入有什么变化？' },
+          { topic: '', speaker: '嘉宾*', body: '收入有所增长。\n\n增速因市场而异。' },
+          { topic: '定价方式', speaker: '嘉宾*', body: '一些公司按用量计费。' },
+        ],
+      }],
+    };
+    return new Response(sse([{ content: { parts: [{ text: JSON.stringify(result) }] }, finishReason: 'STOP' }]));
+  });
+  let result = '';
+  for await (const delta of articleDeltas(env, { ...articleInput, instructions: '' }, signal)) result += delta;
+  const parsed = splitArticle(result);
+  assert.equal(parsed.title, '对话：行业趋势');
+  assert.equal(parsed.intro, '');
+  assert.equal(parsed.sections.length, 1);
+  assert.match(parsed.sections[0].body, /### 收入变化\n\n\*\*主持人：\*\* 行业收入有什么变化？/);
+  assert.ok(parsed.sections[0].body.includes('**嘉宾\\*：** 收入有所增长。\n\n增速因市场而异。'));
+  assert.match(parsed.sections[0].body, /### 定价方式[\s\S]*> 字幕文本/);
+});
 
 test('streams structured bilingual sections with quotes from the submitted captions', async t => {
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {

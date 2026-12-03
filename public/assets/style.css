@@ -108,6 +108,8 @@ textarea { padding: 12px 14px; resize: vertical; min-height: 84px; line-height: 
 #article-intro { color: var(--dim); }
 .article-body { line-height: 1.85; }
 .article-body p { margin: 0 0 .9em; }
+.article-body h4 { margin: 1.3em 0 .55em; font-size: 1.06rem; line-height: 1.5; }
+.article-body h4:first-child { margin-top: 0; }
 .article-body :last-child { margin-bottom: 0; }
 .article-body blockquote { margin: 1em 0; padding-inline: 1em; color: var(--dim); border-left: 3px solid #c8b8f7; }
 .article-body pre, .article-body table { max-width: 100%; overflow: auto; }

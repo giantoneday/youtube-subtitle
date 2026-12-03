@@ -96,7 +96,7 @@ async function youtube(id: string, source: 'youtube' | 'webshare', request: Yout
 
 async function supadata(id: string, key: string, signal: AbortSignal): Promise<Transcript | undefined> {
   const query = new URLSearchParams({
-    url: `https://www.youtube.com/watch?v=${id}`, text: 'false', mode: 'native',
+    url: `https://www.youtube.com/watch?v=${id}`, text: 'false', mode: 'native', lang: 'en',
   });
   const response = await fetch(`https://api.supadata.ai/v1/transcript?${query}`, {
     headers: { 'x-api-key': key }, signal, redirect: 'manual',
