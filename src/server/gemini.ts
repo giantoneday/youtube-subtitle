@@ -74,6 +74,9 @@ async function deepseekJson(
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
     console.warn('DeepSeek returned HTTP', response.status);
+    if (response.status === 401) throw new Error('DeepSeek API Key 无效，请检查 Worker Secret DEEPSEEK_API_KEY。');
+    if (response.status === 402) throw new Error('DeepSeek 账户余额不足。');
+    if (response.status === 429) throw new Error('DeepSeek 请求达到限流阈值，请稍后重试。');
     throw new Error('备用模型 DeepSeek 暂时无法处理请求，请稍后重试。');
   }
   const result = await response.json<{
@@ -108,40 +111,52 @@ async function callModel(
   if (!key) throw new Error('服务尚未配置 Gemini 密钥。你仍可查看内置示例。');
   const action = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
   let model = env.GEMINI_MODEL;
-  const request = () => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:${action}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify({
+  const body = JSON.stringify({
       systemInstruction: { parts: [{ text: instruction }] },
       contents: [{ role: 'user', parts: [{ text: input }] }],
       generationConfig,
-    }),
-    signal,
-    redirect: 'manual',
-  }).catch(error => {
-    signal.throwIfAborted();
-    console.warn('Gemini connection failed', stream ? 'streaming' : 'request', error instanceof Error ? error.name : typeof error);
-    return undefined;
   });
-  const deepseekKey = env.DEEPSEEK_API_KEY?.trim();
+  const request = async () => {
+    const deadline = new AbortController();
+    const timer = part ? setTimeout(() => deadline.abort(), 22_000) : undefined;
+    try {
+      return await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body,
+        signal: AbortSignal.any([signal, deadline.signal]),
+        redirect: 'manual',
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      console.warn(deadline.signal.aborted ? 'Gemini response headers timed out' : 'Gemini connection failed',
+        { model, part: part?.number, error: error instanceof Error ? error.name : typeof error });
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const configuredKey = env.DEEPSEEK_API_KEY?.trim();
+  const deepseekKey = configuredKey === 'DEEPSEEK_API_KEY' ? undefined : configuredKey;
+  const geminiFallback = env.GEMINI_FALLBACK_MODEL;
   const retryable = (response: Response | undefined) => response
-    ? [408, 500, 502, 503, 504].includes(response.status) : Boolean(deepseekKey);
+    ? [408, 500, 502, 503, 504, 524].includes(response.status) : Boolean(deepseekKey || part);
   let response = await request();
-  let overloads = 0;
   let attempt = 0;
-  const retryLimit = deepseekKey ? 1 : 3;
+  let deepseekFailure: string | undefined;
+  const retryLimit = deepseekKey ? 1 : geminiFallback && geminiFallback !== model ? 4 : 3;
   for (; attempt < retryLimit && retryable(response); attempt++) {
     const retryAfter = retryAfterMs(response?.headers.get('Retry-After') ?? null);
-    overloads = response?.status === 503 ? overloads + 1 : 0;
-    const fallback = deepseekKey ? undefined : env.GEMINI_FALLBACK_MODEL;
-    const switchModel = fallback && model !== fallback && overloads >= 2;
-    if (retryAfter > 8_000 && !switchModel) break;
-    if (switchModel) {
-      console.info('Gemini model fallback', { from: model, to: fallback, part: part?.number });
-      model = fallback;
+    const fallback = deepseekKey ? undefined : geminiFallback;
+    const nextModel = fallback && attempt === 1 && model !== fallback ? fallback
+      : fallback && attempt === 3 && model === fallback ? env.GEMINI_MODEL : undefined;
+    if (retryAfter > 8_000 && !nextModel) break;
+    if (nextModel) {
+      console.info('Gemini model fallback', { from: model, to: nextModel, part: part?.number });
+      model = nextModel;
     }
     const backoff = 1_000 * 2 ** attempt + Math.floor(Math.random() * 300);
-    const waitMs = switchModel ? backoff : Math.max(retryAfter, backoff);
+    const waitMs = nextModel ? backoff : Math.max(retryAfter, backoff);
     await response?.body?.cancel().catch(() => {});
     console.info('Gemini retry before receiving output', { status: response?.status, stream, part: part?.number, attempt: attempt + 1, waitMs });
     await delay(waitMs, undefined, { signal });
@@ -152,7 +167,22 @@ async function callModel(
     await response?.body?.cancel().catch(() => {});
     const fallback = env.DEEPSEEK_MODEL?.trim() || 'deepseek-flash';
     console.info('DeepSeek model fallback', { from: model, to: fallback, status: response?.status, part: part?.number });
-    return { json: await deepseekJson(deepseekKey, fallback, instruction, input, generationConfig, signal) };
+    try {
+      return { json: await deepseekJson(deepseekKey, fallback, instruction, input, generationConfig, signal) };
+    } catch (error) {
+      signal.throwIfAborted();
+      deepseekFailure = error instanceof Error ? error.message : 'DeepSeek 请求失败。';
+      if (!geminiFallback || model === geminiFallback) throw error;
+      console.info('Gemini model fallback after DeepSeek failed', { from: model, to: geminiFallback, part: part?.number });
+      model = geminiFallback;
+      response = await request();
+    }
+  }
+  if (deepseekFailure && !response?.ok) {
+    const status = response ? `HTTP ${response.status}` : '连接失败';
+    await response?.body?.cancel().catch(() => {});
+    console.warn('Gemini backup failed after DeepSeek', { status, part: part?.number });
+    throw new Error(`${deepseekFailure} 备用 Gemini 也未能完成请求（${status}）。`);
   }
   if (!response) throw new Error('Worker 无法连接 Gemini，请稍后重试。');
   if (!response.ok) {
@@ -192,7 +222,10 @@ async function* geminiText(response: Response) {
     dataLines = [];
     if (raw === '[DONE]') return '';
     const result = JSON.parse(raw) as GeminiResult;
-    if (result.error) throw new Error('Gemini 在生成过程中出错，请重试。');
+    if (result.error) {
+      console.warn('Gemini reported an error inside its stream');
+      throw new ModelStreamError('Gemini 在生成过程中出错，请重试。');
+    }
     const candidate = result.candidates?.[0];
     const reason = candidate?.finishReason;
     if (reason && reason !== 'STOP' && reason !== 'FINISH_REASON_UNSPECIFIED') {
@@ -210,12 +243,13 @@ async function* geminiText(response: Response) {
   }
   const delta = unpack();
   if (delta) yield delta;
-  if (!finished) throw new Error('文章生成连接提前结束，请重试。');
+  if (!finished) throw new ModelStreamError('文章生成连接提前结束，请重试。');
 }
 
 type ArticleInput = { title: string; transcript: string; instructions: string };
 type ArticlePart = { number: number; total: number };
 class ArticleFormatError extends Error {}
+class ModelStreamError extends Error {}
 
 function captionSeconds(line: string) {
   const time = /^\s*\[((?:\d+:)?\d+:\d{2})\]/.exec(line)?.[1];
@@ -444,12 +478,18 @@ export async function* articleDeltas(
   const concurrency = 2;
   async function renderPart(lines: string[], part: ArticlePart, retry = false): Promise<string[]> {
     const deltas: string[] = [];
+    const modelEnv = retry && env.GEMINI_FALLBACK_MODEL && env.GEMINI_FALLBACK_MODEL !== env.GEMINI_MODEL
+      ? { ...env, GEMINI_MODEL: env.GEMINI_FALLBACK_MODEL, GEMINI_FALLBACK_MODEL: env.GEMINI_MODEL }
+      : env;
     try {
-      for await (const delta of articlePartDeltas(env, data, lines, partSignal, part, retry)) deltas.push(delta);
+      for await (const delta of articlePartDeltas(modelEnv, data, lines, partSignal, part, retry)) deltas.push(delta);
       return deltas;
     } catch (error) {
       partSignal.throwIfAborted();
-      if (error instanceof ArticleFormatError && !retry) return renderPart(lines, part, true);
+      if (!retry && (error instanceof ArticleFormatError || error instanceof ModelStreamError)) {
+        console.info('Retrying unfinished article part', { part: part.number, reason: error.constructor.name });
+        return renderPart(lines, part, true);
+      }
       throw new Error(`第 ${part.number}/${part.total} 段未完成：${error instanceof Error ? error.message : '请重试。'}`);
     }
   }

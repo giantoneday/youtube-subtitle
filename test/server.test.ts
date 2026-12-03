@@ -202,7 +202,10 @@ const longDialogue = {
   transcript: Array.from({ length: 32 }, (_, minute) => `[${minute}:00] 第 ${minute} 分钟的访谈内容`).join('\n'),
 };
 
-function mockDialoguePart(t: TestContext, coverTail: (start: number, attempt: number) => boolean, observed?: string[][]) {
+function mockDialoguePart(
+  t: TestContext, coverTail: (start: number, attempt: number) => boolean,
+  observed?: string[][], interrupt?: (start: number, attempt: number) => boolean,
+) {
   const attempts = new Map<number, number>();
   t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
     const requestBody = JSON.parse(String(init.body));
@@ -222,7 +225,9 @@ function mockDialoguePart(t: TestContext, coverTail: (start: number, attempt: nu
         evidence: coverTail(start, attempt) ? [1, lines.length] : [1],
       }],
     };
-    return new Response(sse([{ content: { parts: [{ text: JSON.stringify(result) }] }, finishReason: 'STOP' }]));
+    const content = { parts: [{ text: JSON.stringify(result) }] };
+    if (interrupt?.(start, attempt)) return new Response(sse([{ content }, { error: { code: 503 } }]));
+    return new Response(sse([{ content, finishReason: 'STOP' }]));
   });
   return attempts;
 }
@@ -237,6 +242,16 @@ test('streams long dialogue in subtitle order and retries a part that omits its 
   assert.equal(article.match(/^# /gm)?.length, 1);
   assert.match(article, /\[31:00\] 第 31 分钟的访谈内容/);
   assert.equal(attempts.get(26), 2);
+});
+
+test('retries an interrupted Gemini segment without duplicating its buffered chapter', async t => {
+  const attempts = mockDialoguePart(t, () => true, undefined, (start, attempt) => start === 11 && attempt === 1);
+  let article = '';
+  for await (const delta of articleDeltas(env, longDialogue, signal)) article += delta;
+  assert.equal(attempts.get(11), 2);
+  const sections = splitArticle(article).sections;
+  assert.equal(sections.length, 6);
+  assert.equal(sections.filter(section => section.title === '第 11 分钟开始').length, 1);
 });
 
 test('does not emit a part with missing tail evidence after retry', async t => {
@@ -353,10 +368,10 @@ test('rejects a stream that closes before Gemini reports completion', async t =>
   await assert.rejects(stream.next(), /提前结束/);
 });
 
-test('retries a Gemini 503 then sends the same input to the fallback model after a second 503', async t => {
+test('retries a Gemini 524 then sends the same input to the fallback model after a 503', async t => {
   let calls = 0;
   const request = t.mock.method(globalThis, 'fetch', async (_url: string, _init: RequestInit) => {
-    if (++calls <= 2) return new Response(null, { status: 503 });
+    if (++calls <= 2) return new Response(null, { status: calls === 1 ? 524 : 503 });
     return new Response(sse([
       { content: { parts: [{ text: '{"title":"标题","intro":"导语","sections":[{"heading":"一节","body":"正文","english":"Source.","evidence":[1]}]}' }] }, finishReason: 'STOP' },
     ]));
@@ -404,6 +419,25 @@ test('does not retry or switch providers for a permanently invalid Gemini reques
   const request = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 400 }));
   await assert.rejects(articleDeltas({ ...env, DEEPSEEK_API_KEY: 'ds-test-key' }, articleInput, signal).next(), /Gemini/);
   assert.equal(request.mock.callCount(), 1);
+});
+
+test('recovers with backup Gemini when DeepSeek rejects the key', async t => {
+  const request = t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === 'https://api.deepseek.com/chat/completions') return new Response(null, { status: 401 });
+    if (!url.includes('/backup-model:')) return new Response(null, { status: 503 });
+    return new Response(sse([
+      { content: { parts: [{ text: '{"title":"标题","intro":"导语","sections":[{"heading":"一节","body":"正文","english":"Source.","evidence":[1]}]}' }] }, finishReason: 'STOP' },
+    ]));
+  });
+  let result = '';
+  const configured = { ...env, DEEPSEEK_API_KEY: 'ds-invalid-key', GEMINI_FALLBACK_MODEL: 'backup-model' };
+  for await (const delta of articleDeltas(configured, articleInput, signal)) result += delta;
+  const providers = request.mock.calls.map(({ arguments: [url] }) => {
+    const endpoint = new URL(String(url));
+    return endpoint.pathname.split('/models/')[1]?.split(':')[0] ?? endpoint.hostname;
+  });
+  assert.deepEqual(providers, [env.GEMINI_MODEL, env.GEMINI_MODEL, 'api.deepseek.com', 'backup-model']);
+  assert.match(result, /## 一节/);
 });
 
 test('reports a Gemini quota error without retrying it', async t => {
