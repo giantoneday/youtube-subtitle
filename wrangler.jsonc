@@ -8,7 +8,7 @@
   "observability": { "logs": { "enabled": true } },
   "assets": { "directory": "./public", "run_worker_first": ["/api/*"] },
   "build": { "command": "npm run build", "watch_dir": ["src", "public/index.html", "public/assets/style.css"] },
-  "vars": { "GEMINI_MODEL": "gemini-3.1-flash-lite" },
+  "vars": { "GEMINI_MODEL": "gemini-3.1-flash-lite", "GEMINI_FALLBACK_MODEL": "gemini-3.5-flash-lite" },
   "durable_objects": {
     "bindings": [{ "name": "RUNS", "class_name": "ArticleRun" }]
   },

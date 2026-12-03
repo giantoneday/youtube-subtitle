@@ -45,7 +45,7 @@ async function readInput(request: Request): Promise<Record<string, unknown>> {
 
 function streamArticle(env: Env, id: string, instructions: string, preview: boolean, imported?: Transcript) {
   const abort = new AbortController();
-  const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(125_000)]);
+  const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(240_000)]);
   const encoder = new TextEncoder();
   const requestId = crypto.randomUUID();
   const started = Date.now();

@@ -353,18 +353,28 @@ test('rejects a stream that closes before Gemini reports completion', async t =>
   await assert.rejects(stream.next(), /提前结束/);
 });
 
-test('retries a temporary Gemini gateway error once before streaming', async t => {
+test('retries a Gemini 503 then sends the same input to the fallback model after a second 503', async t => {
   let calls = 0;
-  const request = t.mock.method(globalThis, 'fetch', async () => {
-    if (++calls === 1) return new Response(null, { status: 503 });
+  const request = t.mock.method(globalThis, 'fetch', async (_url: string, _init: RequestInit) => {
+    if (++calls <= 2) return new Response(null, { status: 503 });
     return new Response(sse([
       { content: { parts: [{ text: '{"title":"标题","intro":"导语","sections":[{"heading":"一节","body":"正文","english":"Source.","evidence":[1]}]}' }] }, finishReason: 'STOP' },
     ]));
   });
   let result = '';
-  for await (const delta of articleDeltas(env, articleInput, signal)) result += delta;
-  assert.equal(request.mock.callCount(), 2);
+  const fallback = 'fallback-model';
+  for await (const delta of articleDeltas({ ...env, GEMINI_FALLBACK_MODEL: fallback }, articleInput, signal)) result += delta;
+  assert.equal(request.mock.callCount(), 3);
+  assert.deepEqual(request.mock.calls.map(call => String(call.arguments[0]).split('/models/')[1]?.split(':')[0]),
+    [env.GEMINI_MODEL, env.GEMINI_MODEL, fallback]);
+  assert.equal(request.mock.calls[0].arguments[1]?.body, request.mock.calls[2].arguments[1]?.body);
   assert.match(result, /## 一节/);
+});
+
+test('does not retry a permanently invalid Gemini request', async t => {
+  const request = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 400 }));
+  await assert.rejects(articleDeltas(env, articleInput, signal).next(), /Gemini/);
+  assert.equal(request.mock.callCount(), 1);
 });
 
 test('reports a Gemini quota error without retrying it', async t => {

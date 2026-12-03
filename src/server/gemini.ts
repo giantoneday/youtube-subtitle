@@ -1,7 +1,8 @@
 import { JSONParser } from '@streamparser/json';
+import { setTimeout as delay } from 'node:timers/promises';
 import { summaryFields, textLines, type Summary } from '../shared.ts';
 
-export type GeminiEnv = { GEMINI_API_KEY?: string; GEMINI_MODEL: string };
+export type GeminiEnv = { GEMINI_API_KEY?: string; GEMINI_MODEL: string; GEMINI_FALLBACK_MODEL?: string };
 
 type GeminiResult = {
   error?: unknown;
@@ -26,6 +27,14 @@ const dialogueInstruction = `将正文整理成主题对话稿。主标题用简
 speaker 只填写发言人名称或角色，不加冒号，不使用 Markdown。仅在字幕明确身份时使用姓名。字幕能辨认角色时可以写“主持人”或“嘉宾”；无法辨认时写“说话者”，单人讲述可以用“讲述者”。不要猜测参与者身份或把观点归给其他人。
 body 是该发言的中文译述，可用空行分隔自然段，需要时保留有序列表。保留原有提问、回答和观点的归属。单人讲述或字幕里没有问答时，按实际发言整理，不编造提问、答复或新发言人。正文、发言人字段和小标题都不添加 Markdown 标题或引号。`;
 
+function retryAfterMs(header: string | null) {
+  if (!header) return 0;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const time = Date.parse(header);
+  return Number.isFinite(time) ? Math.max(0, time - Date.now()) : 0;
+}
+
 async function callGemini(
   env: GeminiEnv,
   instruction: string,
@@ -33,12 +42,13 @@ async function callGemini(
   generationConfig: object,
   signal: AbortSignal,
   stream = false,
+  part?: ArticlePart,
 ): Promise<Response> {
   const key = env.GEMINI_API_KEY;
   if (!key) throw new Error('服务尚未配置 Gemini 密钥。你仍可查看内置示例。');
   const action = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
-  const model = encodeURIComponent(env.GEMINI_MODEL);
-  const request = () => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:${action}`, {
+  let model = env.GEMINI_MODEL;
+  const request = () => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:${action}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
     body: JSON.stringify({
@@ -54,17 +64,30 @@ async function callGemini(
     throw new Error('Worker 无法连接 Gemini，请稍后重试。');
   });
   let response = await request();
-  if ([502, 503, 504].includes(response.status)) {
+  let overloads = 0;
+  for (let attempt = 0; attempt < 3 && [408, 500, 502, 503, 504].includes(response.status); attempt++) {
+    const retryAfter = retryAfterMs(response.headers.get('Retry-After'));
+    overloads = response.status === 503 ? overloads + 1 : 0;
+    const fallback = env.GEMINI_FALLBACK_MODEL;
+    const switchModel = fallback && model !== fallback && overloads >= 2;
+    if (retryAfter > 8_000 && !switchModel) break;
+    if (switchModel) {
+      console.info('Gemini model fallback', { from: model, to: fallback, part: part?.number });
+      model = fallback;
+    }
+    const backoff = 1_000 * 2 ** attempt + Math.floor(Math.random() * 300);
+    const waitMs = switchModel ? backoff : Math.max(retryAfter, backoff);
     await response.body?.cancel().catch(() => {});
-    console.info('Gemini retry before receiving output', { status: response.status, stream });
-    await new Promise(resolve => setTimeout(resolve, 250));
+    console.info('Gemini retry before receiving output', { status: response.status, stream, part: part?.number, attempt: attempt + 1, waitMs });
+    await delay(waitMs, undefined, { signal });
     signal.throwIfAborted();
     response = await request();
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
     if (response.status === 429) throw new Error('Gemini 调用已达到限额，请稍后再试。');
-    console.warn('Gemini returned HTTP', response.status);
+    console.warn('Gemini returned HTTP', response.status, { part: part?.number });
+    if (response.status === 503) throw new Error('Gemini 服务过载，本段重试后仍未成功，请稍后再试。');
     throw new Error('Gemini 暂时无法处理请求，请稍后再试。');
   }
   return response;
@@ -275,7 +298,7 @@ async function* articlePartDeltas(
   }) }], {
     maxOutputTokens: part ? 4800 : dialogue && maxSections > 1 ? 12_000 : 6500,
     responseMimeType: 'application/json', responseSchema: articleSchema(bilingual, maxSections, dialogue, part),
-  }, signal, true);
+  }, signal, true, part);
   const parser = new JSONParser({ paths: ['$.title', '$.intro', '$.sections.*'], keepStack: false });
   const pending: string[] = [];
   let hasTitle = Boolean(part && part.number > 1);
@@ -346,7 +369,7 @@ export async function* articleDeltas(
 
   const abort = new AbortController();
   const partSignal = AbortSignal.any([signal, abort.signal]);
-  const concurrency = 3;
+  const concurrency = 2;
   async function renderPart(lines: string[], part: ArticlePart, retry = false): Promise<string[]> {
     const deltas: string[] = [];
     try {
