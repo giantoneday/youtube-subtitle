@@ -185,3 +185,9 @@ npm run deploy -- --dry-run
 ```sh
 npm run test:live -- https://your-worker.workers.dev video1.txt video2.txt video3.txt
 ```
+
+配置 `SUPADATA_API_KEY` 后，用以下命令验收只提交 YouTube 链接的流程。导出的 TXT 仅供脚本在本地比对各章节引用。脚本要求实际字幕来源为 Supadata，并检查语言、双语文章和 5W1H。
+
+```sh
+npm run test:live -- https://your-worker.workers.dev --supadata video1.txt video2.txt video3.txt
+```
