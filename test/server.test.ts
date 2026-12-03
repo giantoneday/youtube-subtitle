@@ -371,9 +371,38 @@ test('retries a Gemini 503 then sends the same input to the fallback model after
   assert.match(result, /## 一节/);
 });
 
-test('does not retry a permanently invalid Gemini request', async t => {
+test('uses DeepSeek after the Gemini request and one retry fail', async t => {
+  const input = { ...articleInput, transcript: '[0:00] The video mentions a robot.' };
+  const request = t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (new URL(url).hostname === 'generativelanguage.googleapis.com') return new Response(null, { status: 503 });
+    assert.equal(url, 'https://api.deepseek.com/chat/completions');
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get('Authorization'), 'Bearer ds-test-key');
+    assert.equal(headers.has('x-goog-api-key'), false);
+    const body = JSON.parse(String(init.body));
+    assert.equal(body.model, 'deepseek-flash');
+    assert.deepEqual(body.response_format, { type: 'json_object' });
+    assert.deepEqual(JSON.parse(body.messages[1].content), { ...input, transcript: `1. ${input.transcript}` });
+    return Response.json({ choices: [{
+      finish_reason: 'stop',
+      message: { content: JSON.stringify({
+        sections: [{ heading: '机器人', body: '视频提到了机器人。', english: 'The video mentions a robot.', evidence: [1] }],
+        intro: '视频简介',
+        title: '标题',
+      }) },
+    }] });
+  });
+  let result = '';
+  for await (const delta of articleDeltas({ ...env, DEEPSEEK_API_KEY: 'ds-test-key' }, input, signal)) result += delta;
+  assert.deepEqual(request.mock.calls.map(call => new URL(String(call.arguments[0])).hostname),
+    ['generativelanguage.googleapis.com', 'generativelanguage.googleapis.com', 'api.deepseek.com']);
+  assert.match(result, /^# 标题\n\n视频简介\n\n## 机器人/);
+  assert.match(result, /\n\nThe video mentions a robot\.\n\n原字幕片段\n\n> \[0:00\] The video mentions a robot\./);
+});
+
+test('does not retry or switch providers for a permanently invalid Gemini request', async t => {
   const request = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 400 }));
-  await assert.rejects(articleDeltas(env, articleInput, signal).next(), /Gemini/);
+  await assert.rejects(articleDeltas({ ...env, DEEPSEEK_API_KEY: 'ds-test-key' }, articleInput, signal).next(), /Gemini/);
   assert.equal(request.mock.callCount(), 1);
 });
 

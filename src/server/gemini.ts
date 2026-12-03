@@ -2,7 +2,21 @@ import { JSONParser } from '@streamparser/json';
 import { setTimeout as delay } from 'node:timers/promises';
 import { summaryFields, textLines, type Summary } from '../shared.ts';
 
-export type GeminiEnv = { GEMINI_API_KEY?: string; GEMINI_MODEL: string; GEMINI_FALLBACK_MODEL?: string };
+export type GeminiEnv = {
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL: string;
+  GEMINI_FALLBACK_MODEL?: string;
+  DEEPSEEK_API_KEY?: string;
+  DEEPSEEK_MODEL?: string;
+};
+
+type GenerationConfig = {
+  maxOutputTokens: number;
+  responseMimeType: string;
+  responseSchema: { properties: Record<string, unknown> };
+};
+
+type ModelOutput = { response: Response } | { json: string };
 
 type GeminiResult = {
   error?: unknown;
@@ -35,15 +49,61 @@ function retryAfterMs(header: string | null) {
   return Number.isFinite(time) ? Math.max(0, time - Date.now()) : 0;
 }
 
-async function callGemini(
+async function deepseekJson(
+  key: string, model: string, instruction: string, input: string, config: GenerationConfig, signal: AbortSignal,
+) {
+  const response = await fetch('https://api.deepseek.com/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: 'system', content: `${instruction}\n仅返回一个 JSON 对象，严格遵循以下结构。按 properties 的顺序输出字段。\n${JSON.stringify(config.responseSchema)}` },
+        { role: 'user', content: input },
+      ],
+      thinking: { type: 'disabled' },
+      response_format: { type: 'json_object' },
+      max_tokens: config.maxOutputTokens,
+    }),
+    signal,
+    redirect: 'manual',
+  }).catch(() => {
+    signal.throwIfAborted();
+    throw new Error('Worker 无法连接备用模型 DeepSeek，请稍后重试。');
+  });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    console.warn('DeepSeek returned HTTP', response.status);
+    throw new Error('备用模型 DeepSeek 暂时无法处理请求，请稍后重试。');
+  }
+  const result = await response.json<{
+    choices?: { finish_reason?: string; message?: { content?: string } }[];
+  }>();
+  const choice = result.choices?.[0];
+  const content = choice?.message?.content;
+  if (choice?.finish_reason !== 'stop' || typeof content !== 'string' || !content.trim()) {
+    throw new ArticleFormatError('备用模型 DeepSeek 未返回完整的 JSON 内容。');
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(content);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+  } catch {
+    throw new ArticleFormatError('备用模型 DeepSeek 返回的 JSON 格式无效。');
+  }
+  // JSON mode does not guarantee property order. The article parser consumes title and intro first.
+  return JSON.stringify(Object.fromEntries(Object.keys(config.responseSchema.properties).map(key => [key, parsed[key]])));
+}
+
+async function callModel(
   env: GeminiEnv,
   instruction: string,
-  parts: { text: string }[],
-  generationConfig: object,
+  input: string,
+  generationConfig: GenerationConfig,
   signal: AbortSignal,
   stream = false,
   part?: ArticlePart,
-): Promise<Response> {
+): Promise<ModelOutput> {
   const key = env.GEMINI_API_KEY;
   if (!key) throw new Error('服务尚未配置 Gemini 密钥。你仍可查看内置示例。');
   const action = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
@@ -53,7 +113,7 @@ async function callGemini(
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: instruction }] },
-      contents: [{ role: 'user', parts }],
+      contents: [{ role: 'user', parts: [{ text: input }] }],
       generationConfig,
     }),
     signal,
@@ -61,14 +121,19 @@ async function callGemini(
   }).catch(error => {
     signal.throwIfAborted();
     console.warn('Gemini connection failed', stream ? 'streaming' : 'request', error instanceof Error ? error.name : typeof error);
-    throw new Error('Worker 无法连接 Gemini，请稍后重试。');
+    return undefined;
   });
+  const deepseekKey = env.DEEPSEEK_API_KEY?.trim();
+  const retryable = (response: Response | undefined) => response
+    ? [408, 500, 502, 503, 504].includes(response.status) : Boolean(deepseekKey);
   let response = await request();
   let overloads = 0;
-  for (let attempt = 0; attempt < 3 && [408, 500, 502, 503, 504].includes(response.status); attempt++) {
-    const retryAfter = retryAfterMs(response.headers.get('Retry-After'));
-    overloads = response.status === 503 ? overloads + 1 : 0;
-    const fallback = env.GEMINI_FALLBACK_MODEL;
+  let attempt = 0;
+  const retryLimit = deepseekKey ? 1 : 3;
+  for (; attempt < retryLimit && retryable(response); attempt++) {
+    const retryAfter = retryAfterMs(response?.headers.get('Retry-After') ?? null);
+    overloads = response?.status === 503 ? overloads + 1 : 0;
+    const fallback = deepseekKey ? undefined : env.GEMINI_FALLBACK_MODEL;
     const switchModel = fallback && model !== fallback && overloads >= 2;
     if (retryAfter > 8_000 && !switchModel) break;
     if (switchModel) {
@@ -77,12 +142,19 @@ async function callGemini(
     }
     const backoff = 1_000 * 2 ** attempt + Math.floor(Math.random() * 300);
     const waitMs = switchModel ? backoff : Math.max(retryAfter, backoff);
-    await response.body?.cancel().catch(() => {});
-    console.info('Gemini retry before receiving output', { status: response.status, stream, part: part?.number, attempt: attempt + 1, waitMs });
+    await response?.body?.cancel().catch(() => {});
+    console.info('Gemini retry before receiving output', { status: response?.status, stream, part: part?.number, attempt: attempt + 1, waitMs });
     await delay(waitMs, undefined, { signal });
     signal.throwIfAborted();
     response = await request();
   }
+  if (deepseekKey && attempt === retryLimit && retryable(response)) {
+    await response?.body?.cancel().catch(() => {});
+    const fallback = env.DEEPSEEK_MODEL?.trim() || 'deepseek-flash';
+    console.info('DeepSeek model fallback', { from: model, to: fallback, status: response?.status, part: part?.number });
+    return { json: await deepseekJson(deepseekKey, fallback, instruction, input, generationConfig, signal) };
+  }
+  if (!response) throw new Error('Worker 无法连接 Gemini，请稍后重试。');
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
     if (response.status === 429) throw new Error('Gemini 调用已达到限额，请稍后再试。');
@@ -90,7 +162,7 @@ async function callGemini(
     if (response.status === 503) throw new Error('Gemini 服务过载，本段重试后仍未成功，请稍后再试。');
     throw new Error('Gemini 暂时无法处理请求，请稍后再试。');
   }
-  return response;
+  return { response };
 }
 
 function extractText(candidate?: NonNullable<GeminiResult['candidates']>[number]) {
@@ -291,11 +363,11 @@ async function* articlePartDeltas(
   } else {
     instruction += `\n请先输出 title、intro，再输出 sections。${dialogue ? 'intro 留空。' : ''}`;
   }
-  const response = await callGemini(env, instruction, [{ text: JSON.stringify({
+  const output = await callModel(env, instruction, JSON.stringify({
     ...data,
     transcript: lines.map((line, index) => `${index + 1}. ${line}`).join('\n'),
     ...(part ? { questionLines: lines.flatMap((line, index) => /[?？]/.test(line) ? [index + 1] : []) } : {}),
-  }) }], {
+  }), {
     maxOutputTokens: part ? 4800 : dialogue && maxSections > 1 ? 12_000 : 6500,
     responseMimeType: 'application/json', responseSchema: articleSchema(bilingual, maxSections, dialogue, part),
   }, signal, true, part);
@@ -346,7 +418,7 @@ async function* articlePartDeltas(
     }
     pending.push(`## ${chapter}\n\n${content}${translated}\n\n原字幕片段\n\n${quote}\n\n`);
   };
-  for await (const chunk of geminiText(response)) {
+  for await (const chunk of 'json' in output ? [output.json] : geminiText(output.response)) {
     parser.write(chunk);
     yield* pending.splice(0);
   }
@@ -402,12 +474,18 @@ export async function* articleDeltas(
 }
 
 export async function summarize(env: GeminiEnv, data: object): Promise<Summary> {
-  const response = await callGemini(env, summaryInstruction, [{ text: JSON.stringify(data) }],
+  const output = await callModel(env, summaryInstruction, JSON.stringify(data),
     structuredOutput(summaryFields.map(([key]) => key), 1800), AbortSignal.timeout(45_000));
-  const result = await response.json<GeminiResult>();
-  const candidate = result.candidates?.[0];
-  if (candidate?.finishReason !== 'STOP') throw new Error('Gemini 未能完成总结，请重试。');
-  const parsed = JSON.parse(extractText(candidate)) as Partial<Summary>;
+  let json: string;
+  if ('json' in output) {
+    json = output.json;
+  } else {
+    const result = await output.response.json<GeminiResult>();
+    const candidate = result.candidates?.[0];
+    if (candidate?.finishReason !== 'STOP') throw new Error('Gemini 未能完成总结，请重试。');
+    json = extractText(candidate);
+  }
+  const parsed = JSON.parse(json) as Partial<Summary>;
   const fields = summaryFields.map(([key]) => {
     const value = parsed?.[key];
     if (typeof value !== 'string' || !value.trim()) throw new Error('总结格式不完整，请重试。');

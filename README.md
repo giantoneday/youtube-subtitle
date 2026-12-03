@@ -23,6 +23,18 @@ npx wrangler secret put GEMINI_API_KEY
 
 首次部署会创建 SQLite Durable Object 绑定。使用 Supadata 时再执行 `npx wrangler secret put SUPADATA_API_KEY`。以 Wrangler 输出的 `workers.dev` 地址作为公开访问地址。没有 Cloudflare 登录时，可用 `npm run deploy -- --temporary` 部署短期预览，通过 Wrangler 返回的认领链接保留部署。临时预览也可以在未配置密钥时演示内置文章与总结。
 
+## 配置 DeepSeek 备用模型
+
+在 [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) 创建 API Key。部署到 Cloudflare Workers 时，将密钥保存为 Worker Secret。
+
+```sh
+npx wrangler secret put DEEPSEEK_API_KEY
+```
+
+本地调试时，在 `.dev.vars` 中设置同名变量。默认模型为 `deepseek-flash`，可通过 `DEEPSEEK_MODEL` 覆盖。本地写入 `.dev.vars`，线上设置在 `wrangler.jsonc` 的 `vars` 中。
+
+配置 DeepSeek 后，生成文章或章节总结时，若 Gemini 首次请求和一次退避重试都在输出前遇到临时 HTTP 错误或连接失败，应用会把同一份请求交给 DeepSeek。对于文章，长视频只切换失败的分段，并继续校验章节、原字幕引用和中英双语字段。未配置密钥时，继续使用 Gemini 内部的重试和备用模型。
+
 ## Webshare 原字幕回退
 
 使用 Webshare 的 Rotating Proxy Endpoint。部署后运行 `npx wrangler secret put WEBSHARE_PROXY_URL`，在提示中输入 Webshare 给出的 HTTP 代理 URL，例如 `http://USERNAME-rotate:PASSWORD@p.webshare.io:80/`。本地调试可把该值填入 `.dev.vars`。
@@ -170,7 +182,7 @@ flowchart TD
 
 - **字幕清洗**。Worker 从 YouTube 播放器数据读取同一视频的字幕轨，优先人工字幕，再优先中文、英文。JSON3 轨道会合并字幕片段并清除空行与相邻重复行。
 - **文章流式生成**。Worker 使用 Gemini 的 `streamGenerateContent` 接收结构化 SSE，逐节校验字段和字幕行号，再把原字幕片段与正文一并转成 NDJSON。浏览器逐帧更新标题、目录和 Markdown 正文，使用允许列表净化后的 HTML 渲染。网络中断时保留已经展示的正文，生成完成后开放章节总结。
-- **长视频生成**。跨度达到 20 分钟或达到 4 万字符的字幕分段整理，字幕中的密集提问可进一步分段。受众、输出语言和文风要求随每段传给模型，明确要求缩小主题范围或限制篇幅时按整篇生成。每批最多并行两段。Gemini 在输出前返回临时错误时，按退避时间重试失败的请求，最多重试三次。主模型连续两次返回 503 时，同一请求改用 `GEMINI_FALLBACK_MODEL`（默认 `gemini-3.5-flash-lite`），沿用相同字幕和生成要求。每段首尾章节须引用对应字幕区域，校验失败时仅重试该段一次。仍然失败时，页面保留已完成内容并提示中断。文章目录列出全部大章并支持独立滚动。
+- **长视频生成**。跨度达到 20 分钟或达到 4 万字符的字幕分段整理，字幕中的密集提问可进一步分段。受众、输出语言和文风要求随每段传给模型，明确要求缩小主题范围或限制篇幅时按整篇生成。每批最多并行两段。配置 DeepSeek 时，Gemini 遇到临时故障先退避重试一次，仍失败则切换至 DeepSeek。仅配置 Gemini 时最多重试三次，主模型连续两次返回 503 后可切换到 `GEMINI_FALLBACK_MODEL`（默认 `gemini-3.5-flash-lite`）。每段首尾章节须引用对应字幕区域，校验失败时仅重试该段一次。仍然失败时，页面保留已完成内容并提示中断。文章目录列出全部大章并支持独立滚动。
 - **生成要求**。留空时按笔试题示例输出简体中文对话稿，依次呈现主题章节、小标题和带加粗发言人标签的对话，章节标题旁可展开 5W1H。用户也可指定任务重心、文体、受众及限制，例如「面向儿童，逐节提供中英双语」。要求与字幕分别放进模型的输入数据，系统指令约束章节结构和事实来源。表单上限为 1000 字符。
 - **章节 5W1H**。生成成功后，Worker 用随机生成编号将完整字幕、文章和来源写入 SQLite Durable Object，保留 24 小时。前端请求 `POST /api/runs/{runId}/sections/{sectionId}/summary`，无需请求体。服务端用同一套章节解析规则定位正文，结合整篇文章和完整字幕生成六字段 JSON，按章节校验和缓存。相同章节并发请求共享一次生成。
 - **工程取舍**。单个 Worker 托管静态页面和 API，使用原生 HTTP 流减少中间依赖。公开接口有长度和按 IP 的频率限制，密钥存放在 Worker secrets。字幕超出 35 万字符时提示选择较短视频，以保留章节总结所需的完整上下文。
