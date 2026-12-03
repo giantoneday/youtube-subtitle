@@ -29,9 +29,132 @@ npx wrangler secret put GEMINI_API_KEY
 
 直连收到 YouTube 真人验证、验证页跳转、HTTP 429，或 YouTube 已列出字幕轨但下载时返回空内容时，Worker 会通过 Webshare 重试一次。Worker 连接到 Webshare 后建立 HTTPS 隧道，仅用于读取 YouTube 视频页和原字幕轨。页面在取到字幕时显示「原字幕（Webshare）」。如果代理出口也取不到原字幕，应用继续使用后续来源。
 
+## 整体架构
+
+网页和 API 由同一个 Cloudflare Worker 部署提供。静态资源负责页面展示和交互，Worker API 编排字幕获取、Gemini 请求和流式响应。每次成功生成对应一个 SQLite Durable Object，用于保存正文、字幕和章节总结。
+
+```mermaid
+flowchart LR
+    Browser["浏览器<br/>表单、目录、正文、5W1H"]
+
+    subgraph CF["Cloudflare Workers 部署"]
+        Assets["静态资源<br/>HTML、CSS、客户端 JS"]
+        API["Worker API<br/>请求校验、限流、流式编排"]
+        Captions["字幕获取<br/>解析、清洗、回退"]
+        Run["ArticleRun Durable Object<br/>SQLite 上下文与章节缓存"]
+    end
+
+    subgraph Outside["外部服务"]
+        YouTube["YouTube 视频页与字幕"]
+        Webshare["Webshare 代理"]
+        Supadata["Supadata 原字幕 API"]
+        Gemini["Gemini API"]
+    end
+
+    Assets -->|页面和脚本| Browser
+    Browser -->|POST 请求| API
+    API -->|NDJSON 正文或 JSON 总结| Browser
+    API --> Captions
+    Captions -->|直连| YouTube
+    Captions -.->|特定失败时重试| Webshare
+    Webshare -->|HTTPS 隧道| YouTube
+    Captions -.->|可选原字幕回退| Supadata
+    Captions -.->|语音转录回退| Gemini
+    API -->|生成正文| Gemini
+    API -->|保存生成结果或读取章节总结| Run
+    Run -->|缓存未命中时生成 5W1H| Gemini
+```
+
+| 模块 | 主要职责 |
+| --- | --- |
+| [页面](public/index.html)和[客户端](src/client/main.ts) | 提交表单，读取增量并更新页面，按需打开章节总结 |
+| [Worker 入口](src/worker.ts) | 路由、输入校验、按 IP 限流、将模型增量转成 NDJSON |
+| [字幕模块](src/server/subtitles.ts)和 [Webshare](src/server/webshare.ts) | 选字幕轨、清洗 JSON3、执行代理与其他来源回退 |
+| [Gemini 客户端](src/server/gemini.ts) | 视频语音转录、文章流式生成、结构化总结 |
+| [ArticleRun](src/server/run.ts)和[共享解析](src/shared.ts) | 以 `runId` 保存一次生成的上下文，使用统一的章节编号并缓存总结 |
+
+## 点击「生成文章」后的流程
+
+按钮的 `type="submit"` 触发它所在表单的 `submit` 事件。客户端用 `preventDefault()` 阻止浏览器跳转，再调用 `generate(false)`，校验链接、进入生成状态，并把 `url` 和可选的 `instructions` 作为 JSON 发送到 `POST /api/articles`。
+
+```mermaid
+sequenceDiagram
+    actor User as 用户
+    participant UI as 浏览器
+    participant API as Worker API
+    participant CC as 字幕模块
+    participant AI as Gemini
+    participant Run as ArticleRun
+
+    User->>UI: 点击「生成文章」
+    UI->>UI: 表单 submit，校验链接
+    UI->>API: POST /api/articles，发送 url 和 instructions
+    API->>API: 校验请求、确认密钥、检查限流
+    API-->>UI: 打开 NDJSON 流，发送 status
+    API->>CC: 按视频 ID 获取字幕或转录
+    CC-->>API: 字幕文本与来源
+    API-->>UI: 发送 source 和 status
+    API->>AI: streamGenerateContent，提交字幕与生成要求
+    loop 每批正文增量
+        AI-->>API: SSE 文本片段
+        API-->>UI: NDJSON text 事件
+        UI->>UI: 累加 Markdown，按帧更新文章与目录
+    end
+    API->>API: 校验完整文章的标题与章节
+    API->>Run: 用 runId 保存来源、字幕和全文
+    Run-->>API: 保存成功
+    API-->>UI: done，携带 runId 和章节数
+    UI->>UI: 启用章节的 5W1H 按钮
+
+    User->>UI: 首次打开某章节的 5W1H
+    UI->>API: POST /api/runs/{runId}/sections/{sectionId}/summary
+    Note over UI,API: 两个编号在 URL 中，请求无正文
+    API->>Run: 按 runId 定位记录，按 sectionId 读取总结
+    alt 命中已有总结
+        Run-->>API: 返回缓存的六项总结
+    else 首次生成该章节的总结
+        Run->>AI: 提交完整字幕、全文和当前章节
+        AI-->>Run: 返回 5W1H 结构化 JSON
+        Run->>Run: 校验并缓存六个字段
+        Run-->>API: 返回六项总结
+    end
+    API-->>UI: JSON 总结
+    UI-->>User: 展开显示六项结果
+```
+
+生成过程中，`status` 更新进度，`source` 标注字幕来源，`text` 携带正文片段。请求校验失败时，Worker 返回 HTTP 错误响应。流已打开后发生失败时，Worker 发送 `error` 事件，页面保留已渲染的正文。主动停止生成也会保留已经显示的部分。生成成功的记录保留 24 小时。
+
+「预览文章」复用同一个 API 和流式渲染，发送 `{ "preview": true }`，使用内置正文及总结。
+
+## 字幕获取与回退
+
+```mermaid
+flowchart TD
+    Start["解析 YouTube 视频 ID"] --> Direct["直连视频页，读取字幕轨与 JSON3"]
+    Direct --> HasDirect{"取得字幕？"}
+    HasDirect -->|是| Ready["返回清洗后的文本与来源"]
+    HasDirect -->|否| ProxyOK{"已配置 Webshare 且遇到验证、限流或字幕轨为空？"}
+    ProxyOK -->|是| Proxy["通过 Webshare 重试一次原字幕"]
+    Proxy --> HasProxy{"取得字幕？"}
+    HasProxy -->|是| Ready
+    HasProxy -->|否| SupaOK{"已配置 Supadata？"}
+    ProxyOK -->|否| SupaOK
+    SupaOK -->|是| Supa["尝试 Supadata 原字幕"]
+    Supa --> HasSupa{"取得字幕？"}
+    HasSupa -->|是| Ready
+    HasSupa -->|否| SampleOK{"是否为题目示例视频？"}
+    SupaOK -->|否| SampleOK
+    SampleOK -->|是| Sample["使用内置示例整理稿"]
+    Sample --> Ready
+    SampleOK -->|否| Voice["由 Gemini 转录视频口语"]
+    Voice --> HasWords{"得到有效转录？"}
+    HasWords -->|是| Ready
+    HasWords -->|否| Error["向页面发送错误"]
+```
+
 ## 实现
 
-- **字幕来源**。Worker 解析 YouTube 视频 ID，只请求固定的 YouTube 域名。它从视频页的播放器数据读取字幕轨道，优先使用人工字幕，再优先中文、英文。JSON3 轨道会合并字幕片段并清除空行与相邻重复行。直连失败时，配置了 Supadata 则先尝试读取原字幕。题目示例视频可使用内置整理稿。其他公开视频还可交给 Gemini 转录口语，页面会标注「Gemini 语音转录」。这一步使用现有 Gemini 密钥，受公开视频支持范围、模型和用量限制。
+- **字幕清洗**。Worker 只请求固定的 YouTube 域名，并从播放器数据读取字幕轨，优先人工字幕，再优先中文、英文。JSON3 轨道会合并字幕片段并清除空行与相邻重复行。Gemini 备用转录受公开视频支持范围、模型和用量限制。
 - **文章流式生成**。Worker 用 Gemini 的 `streamGenerateContent` 读取 SSE，将正文增量转换为 NDJSON 发给浏览器。浏览器逐帧更新标题、目录和 Markdown 正文，使用允许列表净化后的 HTML 渲染。网络中断时保留已经展示的正文，生成完成后开放章节总结。
 - **生成要求**。用户可指定任务重心、文体、受众及限制，例如「面向儿童，逐节提供中英双语」。默认以简体中文输出，中英双语共用一套章节。要求与字幕分别放进模型的输入数据，系统指令约束章节结构和事实来源。表单上限为 1000 字符。
 - **章节 5W1H**。生成成功后，Worker 用随机生成编号将完整字幕、文章和来源写入 SQLite Durable Object，保留 24 小时。前端请求 `POST /api/runs/{runId}/sections/{sectionId}/summary`，无需请求体。服务端用同一套章节解析规则定位正文，结合整篇文章和完整字幕生成六字段 JSON，按章节校验和缓存。相同章节并发请求共享一次生成。
