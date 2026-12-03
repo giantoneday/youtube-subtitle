@@ -270,6 +270,42 @@ test('keeps a brief independent question and its answer in their own part', asyn
   ]);
 });
 
+test('keeps audience and bilingual requirements when generating every long-video part', async t => {
+  const instructions = '生成面向中国老年人的中英文的版本。\n';
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const payload = JSON.parse(String(init.body));
+    const input = JSON.parse(payload.contents[0].parts[0].text);
+    const lines = input.transcript.split('\n');
+    const first = lines[0].startsWith('1. [0:00]');
+    assert.equal(input.instructions, instructions);
+    assert.ok(payload.generationConfig.responseSchema.properties.sections.items.required.includes('english'));
+    assert.match(payload.systemInstruction.parts[0].text, /english 提供意义一致的英文/);
+    const result = {
+      ...(first ? { title: '长视频访谈' } : {}),
+      sections: [{heading: '章节', body: '中文正文。', english: 'English version.', evidence: [1, lines.length]}],
+    };
+    return new Response(sse([{ content: { parts: [{ text: JSON.stringify(result) }] }, finishReason: 'STOP' }]));
+  });
+  let article = '';
+  for await (const delta of articleDeltas(env, { ...longDialogue, instructions }, signal)) article += delta;
+  assert.equal(fetch.mock.callCount(), 6);
+  assert.equal(splitArticle(article).sections.filter(section => /English version\./.test(section.body)).length, 6);
+  assert.match(article, /\[31:00\] 第 31 分钟的访谈内容/);
+});
+
+test('keeps an explicit whole-article chapter limit in one generation request', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const payload = JSON.parse(String(init.body));
+    assert.match(JSON.parse(payload.contents[0].parts[0].text).transcript, /32\. \[31:00\]/);
+    const result = {
+      title: '简版', intro: '导语。', sections: [{heading: '唯一章节', body: '正文。', evidence: [1]}],
+    };
+    return new Response(sse([{ content: { parts: [{ text: JSON.stringify(result) }] }, finishReason: 'STOP' }]));
+  });
+  for await (const _ of articleDeltas(env, { ...longDialogue, instructions: '最多 1 章' }, signal)) { /* drain */ }
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
 test('streams structured bilingual sections with quotes from the submitted captions', async t => {
   const cues = [
     '[1:46] middle of the AI revolution. Mark, what',

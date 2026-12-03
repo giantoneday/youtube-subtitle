@@ -185,6 +185,7 @@ function articleParts(lines: string[], characters: number) {
 }
 
 const bilingualRequest = /中英|英汉|双语|中文[\s\S]*英文|英文[\s\S]*中文|\bbilingual\b|chinese[\s\S]*english|english[\s\S]*chinese/i;
+const limitedCoverageRequest = /(?:只|仅)\s*(?:讲|整理|总结|提炼|分析|介绍|关注|覆盖|看|(?:要|需要)?[前后])|(?:聚焦|专讲|一句话|一段话)|(?:不超过|最多|至多|限定为|只要)\s*[\d一二两三四五六七八九十百千]+\s*(?:个?章节|章|字|词|段|分钟)|\b(?:focus only on|cover only|only cover|in one sentence|in one paragraph)\b/i;
 const textSchema = { type: 'STRING' };
 
 function articleSchema(bilingual: boolean, maxSections: number, dialogue: boolean, part?: ArticlePart) {
@@ -259,7 +260,10 @@ async function* articlePartDeltas(
   const evidenceMaximum = Math.max(1, Math.floor(lines.length * 0.3));
   let instruction = dialogue ? `${articleInstruction}\n\n${dialogueInstruction}` : articleInstruction;
   if (part) {
-    instruction += `\n\n这是长视频的第 ${part.number}/${part.total} 段。只按本段字幕整理，按顺序保留所有独立话题及其来回问答，包括与主主题无关的独立提问。questionLines 列出了带问号的字幕行，先逐条回查其前后字幕。明确的采访提问即使几秒就回答完，也要写出问题和对应回答；只属于同一话题的追问可以共用小标题，修辞问句不单列。不要因为话题短或与全片主题无关而跳过。通常写一至两个章节，每个独立话题单独用一个小标题。主标题可依据视频标题概括全篇。章节标题、小标题和发言正文均用简体中文，不输出英文复述。
+    const presentation = dialogue ? '每个独立话题单独用一个小标题。标题、小标题和发言正文均用简体中文。'
+      : bilingual ? '章节标题和 body 用简体中文，english 提供意义一致的英文。两种语言都按指定受众调整表述。'
+        : '按读者要求选择语言、文体和受众，未指定语言时用简体中文。不同话题分段写。';
+    instruction += `\n\n这是长视频的第 ${part.number}/${part.total} 段。只按本段字幕整理，按顺序保留所有独立话题及其来回问答，包括与主主题无关的独立提问。questionLines 列出了带问号的字幕行，先逐条回查其前后字幕。明确的采访提问即使几秒就回答完，也要写出问题和对应回答；只属于同一话题的追问可以一起处理，修辞问句不单列。不要因为话题短或与全片主题无关而跳过。通常写一至两个章节。主标题可依据视频标题概括全篇。${presentation}
 写出本段前部的讨论和最后一项有内容的讨论。第一章至少引用一条行号在 1 到 ${evidenceMaximum} 之间的字幕；最后一章至少引用一条行号在 ${evidenceMinimum} 到 ${lines.length} 之间的字幕。若最后只有零碎收尾，用原字幕说明收尾。按响应结构返回本段，不添加导语。${retry ? '上一次本段未通过校验。确认所有章节、发言和首尾引文都完整，再返回结果。' : ''}`;
   } else {
     instruction += `\n请先输出 title、intro，再输出 sections。${dialogue ? 'intro 留空。' : ''}`;
@@ -334,7 +338,7 @@ export async function* articleDeltas(
   env: GeminiEnv, data: ArticleInput, signal: AbortSignal, onPart?: (part: ArticlePart) => void,
 ) {
   const lines = data.transcript.split(/\r?\n/).filter(line => line.trim());
-  const parts = data.instructions.trim() ? [lines] : articleParts(lines, data.transcript.length);
+  const parts = limitedCoverageRequest.test(data.instructions) ? [lines] : articleParts(lines, data.transcript.length);
   if (parts.length === 1) {
     yield* articlePartDeltas(env, data, lines, signal);
     return;

@@ -28,6 +28,7 @@ const title = element('article-title');
 const intro = element('article-intro');
 const sections = element('sections');
 const toc = element('toc');
+const tocHeading = document.getElementById('toc-heading');
 const tocList = element('toc-list');
 const watch = element<HTMLAnchorElement>('watch');
 const source = element('source');
@@ -90,6 +91,12 @@ function addSection(id: string): SectionView {
   sections.append(section);
   const link = document.createElement('a');
   link.href = `#${section.id}`;
+  link.addEventListener('click', event => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    section.scrollIntoView({ block: 'start', behavior: 'instant' });
+    history.replaceState(history.state, '', link.hash);
+  });
   const item = document.createElement('li');
   item.append(link);
   tocList.append(item);
@@ -162,6 +169,7 @@ function paint() {
       view.markdown = section.body;
     }
   });
+  if (tocHeading) tocHeading.textContent = `文章目录 · ${parsed.sections.length} 章`;
   toc.hidden = parsed.sections.length === 0;
 }
 
