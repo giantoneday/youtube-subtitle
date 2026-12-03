@@ -2,6 +2,19 @@
 
 输入带字幕的 YouTube 视频链接，将字幕整理成中文文章。正文生成时逐段显示，每个章节都可展开查看 Who、What、When、Where、Why、How 六项总结。
 
+## 项目链接
+
+- **GitHub 仓库** [giantoneday/youtube-subtitle](https://github.com/giantoneday/youtube-subtitle)
+- **线上体验** [youtube-subtitle.foamy-cylinder.workers.dev](https://youtube-subtitle.foamy-cylinder.workers.dev/)
+
+## 实现摘要
+
+- **获取和处理字幕**。Worker 解析视频 ID，读取 YouTube 字幕轨，优先人工字幕，并清理空行和相邻重复内容，保留时间戳。直连受限时按配置尝试 Webshare 和 Supadata 原字幕。自动获取失败时，可以导入带同一视频 ID 的字幕 TXT。
+- **调用 Gemini 并流式展示**。Worker 调用 Gemini 的 `streamGenerateContent`，解析 SSE 中的结构化结果，将完成的标题和章节转为 NDJSON 发送给浏览器。浏览器边读响应边渲染正文和目录。长视频按字幕顺序分段输出，每段通过引用校验后显示。
+- **应用用户的生成要求**。默认生成简体中文对话稿。用户可指定受众、语言、文风和重点，例如「面向儿童，逐节提供中英双语」。长视频各段沿用同一份生成要求，章节引用对应本次取得的字幕。
+- **生成章节级 5W1H**。文章完成后，Worker 将文章和字幕保存到 SQLite Durable Object。读者展开某个章节时，服务端结合完整字幕和指定章节生成六项总结，再按章节缓存结果。
+- **工程取舍**。一个 Cloudflare Worker 托管页面与 API，使用原生 HTTP 流。长字幕限制并发，临时故障只重试受影响的分段。正文保留可回查的时间戳引用，完整字幕和全部章节各支持一键导出。
+
 ## 本地运行
 
 需要 Node.js 22 或更新版本。
