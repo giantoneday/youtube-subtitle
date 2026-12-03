@@ -1,6 +1,6 @@
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
-import { maxCaptionFileBytes, sampleUrl, splitArticle, summaryFields, textLines, videoId, type ArticleEvent, type Summary } from '../shared.ts';
+import { formatCaptionExport, maxCaptionFileBytes, sampleUrl, splitArticle, summaryFields, textLines, videoId, type ArticleEvent, type Summary, type Video } from '../shared.ts';
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
@@ -19,6 +19,11 @@ const status = element('status');
 const error = element('error');
 const resultError = element('result-error');
 const result = element('result');
+const articleResult = element('article-result');
+const captionPanel = element('caption-panel');
+const captionText = element('caption-text');
+const captionCount = element('caption-count');
+const captionDownload = element<HTMLAnchorElement>('caption-download');
 const title = element('article-title');
 const intro = element('article-intro');
 const sections = element('sections');
@@ -160,6 +165,24 @@ function setBusy(busy: boolean) {
   resultCancel.hidden = !busy;
 }
 
+function showResult() {
+  if (!result.hidden) return;
+  result.hidden = false;
+  result.scrollIntoView({ block: 'start', behavior: 'instant' });
+}
+
+function showCaptions(video: Video, transcript: string) {
+  const lines = transcript.split('\n').filter(line => line.trim());
+  const lastTime = /^\[([\d:]+)\]/.exec(lines.at(-1) ?? '')?.[1];
+  captionCount.textContent = `${lines.length} 行字幕${lastTime ? ` · 末条时间 ${lastTime}` : ''}`;
+  captionText.textContent = transcript;
+  captionText.scrollTop = 0;
+  captionDownload.download = `youtube-${video.id}-transcript.txt`;
+  captionDownload.href = URL.createObjectURL(new Blob([formatCaptionExport(video, transcript)], { type: 'text/plain;charset=utf-8' }));
+  captionPanel.hidden = false;
+  showResult();
+}
+
 async function generate(isPreview: boolean) {
   if (active) return;
   if (!isPreview && !videoId(url.value)) {
@@ -180,6 +203,13 @@ async function generate(isPreview: boolean) {
   sections.replaceChildren();
   toc.hidden = true;
   result.hidden = true;
+  articleResult.hidden = true;
+  captionPanel.hidden = true;
+  captionText.textContent = '';
+  if (captionDownload.hasAttribute('href')) {
+    URL.revokeObjectURL(captionDownload.href);
+    captionDownload.removeAttribute('href');
+  }
   error.hidden = true;
   resultError.hidden = true;
   title.textContent = '正在生成文章';
@@ -201,6 +231,7 @@ async function generate(isPreview: boolean) {
       throw new Error(data.error || '文章生成失败，请重试。');
     }
     if (!response.body) throw new Error('无法读取生成结果。');
+    let video: Video | undefined;
     for await (const line of textLines(response.body)) {
       if (!line) continue;
       const event = JSON.parse(line) as ArticleEvent;
@@ -209,6 +240,7 @@ async function generate(isPreview: boolean) {
           status.textContent = event.message + '…';
           break;
         case 'source':
+          video = event.video;
           source.textContent = event.video.source === 'preview' ? '示例预览'
             : event.video.source === 'sample' ? '内置示例素材'
               : event.video.source === 'imported' ? '导入原字幕 · 已核对视频 ID'
@@ -217,10 +249,13 @@ async function generate(isPreview: boolean) {
           watch.href = `https://www.youtube.com/watch?v=${event.video.id}`;
           watch.title = event.video.title;
           break;
+        case 'captions':
+          if (video) showCaptions(video, event.transcript);
+          break;
         case 'text':
           if (!article) {
-            result.hidden = false;
-            result.scrollIntoView({ block: 'start', behavior: 'instant' });
+            articleResult.hidden = false;
+            showResult();
           }
           article += event.delta;
           if (!frame) frame = requestAnimationFrame(paint);
@@ -239,16 +274,18 @@ async function generate(isPreview: boolean) {
     throw new Error('生成连接提前结束，请重试。');
   } catch (failure) {
     if (controller.signal.aborted) {
-      status.textContent = article ? '已停止 · 以下为已生成的部分' : '已停止生成';
-      if (article) {
+      status.textContent = article ? '已停止 · 以下为已生成的部分'
+        : captionPanel.hidden ? '已停止生成' : '已停止生成 · 可继续查看和下载字幕';
+      if (!result.hidden) {
         resultError.textContent = status.textContent;
         resultError.hidden = false;
       }
     } else {
-      status.textContent = article ? '生成中断 · 以下为已生成的部分' : '';
+      status.textContent = article ? '生成中断 · 以下为已生成的部分'
+        : captionPanel.hidden ? '' : '文章生成中断 · 可查看和下载字幕';
       error.textContent = failure instanceof Error ? failure.message : '文章生成失败，请重试。';
       error.hidden = false;
-      if (article) {
+      if (!result.hidden) {
         resultError.textContent = error.textContent;
         resultError.hidden = false;
       }

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { articleDeltas, summarize } from '../src/server/gemini.ts';
 import { parseCaptionExport } from '../src/server/caption-export.ts';
 import { getTranscript } from '../src/server/subtitles.ts';
-import { sampleId } from '../src/shared.ts';
+import { formatCaptionExport, sampleId } from '../src/shared.ts';
 
 const env = { GEMINI_API_KEY: 'test-key', GEMINI_MODEL: 'test-model' };
 const captionEnv = {};
@@ -99,6 +99,14 @@ test('accepts real export format and rejects a different ID, invalid cues, or em
   assert.throws(() => parseCaptionExport(header + '[0:05]', sampleId), /没有有效/);
   assert.throws(() => parseCaptionExport(header, sampleId), /没有有效/);
   assert.throws(() => parseCaptionExport('x'.repeat(350_001), sampleId), /超出/);
+});
+
+test('exports the entire timestamped transcript through its last cue', () => {
+  const transcript = '[0:01] 开场\n[29:32] 中间\n[1:03:42] 最后一条';
+  const file = formatCaptionExport({ id: sampleId, language: 'zh-Hans' }, transcript);
+  const result = parseCaptionExport(file, sampleId);
+  assert.equal(result.language, 'zh-Hans');
+  assert.equal(result.transcript, transcript);
 });
 
 test('retries the video page and original subtitle track through Webshare after a verification page', async t => {

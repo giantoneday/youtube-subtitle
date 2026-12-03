@@ -78,12 +78,14 @@ for (const { id, captionExport, reference } of fixtures) {
   const requestId = response.headers.get('X-Request-ID');
   let video;
   let done;
+  let transcript;
   let chunks = 0;
   let markdown = '';
   for await (const line of textLines(response.body)) {
     const event = JSON.parse(line);
     if (event.type === 'error') throw new Error(`${id} [${requestId}] ${event.code ?? event.type}: ${event.message}`);
     if (event.type === 'source') video = event.video;
+    if (event.type === 'captions') transcript = event.transcript;
     if (event.type === 'done') done = event;
     if (event.type === 'text') {
       markdown += event.delta;
@@ -92,6 +94,8 @@ for (const { id, captionExport, reference } of fixtures) {
   }
   assert.equal(video?.id, id);
   assert.equal(video?.source, expectedSource, `${id} [${requestId}] unexpected caption source`);
+  assert.ok(transcript?.trim(), `${id} [${requestId}] missing full transcript`);
+  if (!useSupadata) assert.equal(transcript, reference.transcript, `${id} [${requestId}] transcript changed during streaming`);
   if (reference.language) {
     assert.equal(video.language?.toLowerCase().split('-')[0], reference.language.toLowerCase().split('-')[0],
       `${id} [${requestId}] caption language did not match the source file`);
@@ -130,5 +134,5 @@ for (const { id, captionExport, reference } of fixtures) {
   const missing = await post(`/api/runs/${done.runId}/sections/99/summary`);
   assert.equal(missing.status, 404);
   console.log(JSON.stringify({ id, requestId, source: video.source, chapters: sections.length,
-    textEvents: chunks, quoteVariants, summaries: 'passed' }));
+    textEvents: chunks, captionLines: transcript.split('\n').length, quoteVariants, summaries: 'passed' }));
 }

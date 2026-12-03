@@ -72,6 +72,7 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
           console.info('article captions ready', { requestId, source: video.source, ms: Date.now() - started });
           stage = 'article';
           send({ type: 'source', video });
+          if (!preview) send({ type: 'captions', transcript });
           send({ type: 'status', message: preview ? '正在呈现示例文章' : '正在生成中文文章' });
           let article = '';
           if (preview) {

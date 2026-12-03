@@ -20,9 +20,18 @@ export type Video = {
 export type ArticleEvent =
   | { type: 'status'; message: string }
   | { type: 'source'; video: Video }
+  | { type: 'captions'; transcript: string }
   | { type: 'text'; delta: string }
   | { type: 'done'; runId: string; sectionCount: number }
   | { type: 'error'; message: string; code?: 'CAPTIONS_UNAVAILABLE' };
+
+export function formatCaptionExport(video: Pick<Video, 'id' | 'language'>, transcript: string) {
+  const metadata = ['YouTube transcript', `Video ID: ${video.id}`];
+  if (video.language && /^[a-z]{2,8}(?:-[a-z0-9]{2,8})*$/i.test(video.language)) {
+    metadata.push(`Language: ${video.language}`);
+  }
+  return `${metadata.join('\n')}\n\n${transcript}\n`;
+}
 
 export function videoId(input: string): string | null {
   try {

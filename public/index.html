@@ -62,7 +62,14 @@
     <section id="result" aria-label="生成结果" hidden>
       <div class="result-meta"><span id="source"></span><div class="result-controls"><button class="secondary" id="result-cancel" type="button" hidden>停止生成</button><a id="watch" target="_blank" rel="noopener noreferrer">打开原视频</a></div></div>
       <p class="error" id="result-error" hidden></p>
-      <div class="result-grid">
+      <section class="caption-panel" id="caption-panel" aria-labelledby="caption-heading" hidden>
+        <div class="caption-panel-header">
+          <div><h2 id="caption-heading">原字幕全文</h2><p id="caption-count"></p></div>
+          <a class="secondary caption-download" id="caption-download" download>下载字幕 TXT</a>
+        </div>
+        <pre id="caption-text" tabindex="0" role="region" aria-label="可滚动的原字幕全文"></pre>
+      </section>
+      <div class="result-grid" id="article-result" hidden>
         <aside id="toc" hidden><nav aria-label="文章目录"><p>文章目录</p><ol id="toc-list"></ol></nav></aside>
         <article id="article" aria-labelledby="article-title">
           <h2 id="article-title">正在生成文章</h2>
