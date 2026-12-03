@@ -1,0 +1,139 @@
+import { sampleId, splitArticle, videoId, type ArticleEvent } from './shared.ts';
+import { previewArticle, sample } from './server/demo.ts';
+import { articleDeltas, type GeminiEnv } from './server/gemini.ts';
+import { ArticleRun } from './server/run.ts';
+import { getTranscript } from './server/subtitles.ts';
+
+export { ArticleRun };
+
+type Env = GeminiEnv & {
+  RUNS: DurableObjectNamespace<ArticleRun>;
+  GENERATION_LIMIT: RateLimit;
+  SUMMARY_LIMIT: RateLimit;
+  SUPADATA_API_KEY?: string;
+};
+
+const maxRequestBytes = 16_384;
+const errorJson = (error: string, status: number) => Response.json({ error }, {
+  status, headers: { 'Cache-Control': 'no-store' },
+});
+
+async function readInput(request: Request): Promise<Record<string, unknown>> {
+  if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('application/json')) throw new Error();
+  const reader = request.body?.getReader();
+  if (!reader) throw new Error();
+  const decoder = new TextDecoder();
+  let input = '';
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxRequestBytes) throw new Error();
+      input += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  const body = JSON.parse(input + decoder.decode());
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error();
+  return body;
+}
+
+function streamArticle(env: Env, id: string, instructions: string, preview: boolean) {
+  const abort = new AbortController();
+  const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(125_000)]);
+  const encoder = new TextEncoder();
+  let closed = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const send = (event: ArticleEvent) => {
+        if (!closed) controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'));
+      };
+      void (async () => {
+        try {
+          send({ type: 'status', message: preview ? '正在打开示例' : '正在读取视频字幕' });
+          const source = preview ? { ...sample, source: 'preview' as const } : await getTranscript(id, env.SUPADATA_API_KEY, signal);
+          const { transcript, ...video } = source;
+          if (transcript.length > 350_000) throw new Error('字幕超出 35 万字符，请选择较短的视频。');
+          send({ type: 'source', video });
+          send({ type: 'status', message: preview ? '正在呈现示例文章' : '正在生成中文文章' });
+          let article = '';
+          if (preview) {
+            for (const delta of previewArticle.match(/[\s\S]{1,48}/gu) ?? []) {
+              signal.throwIfAborted();
+              article += delta;
+              send({ type: 'text', delta });
+              await new Promise(resolve => setTimeout(resolve, 65));
+            }
+          } else {
+            for await (const delta of articleDeltas(env, { title: video.title, transcript, instructions }, signal)) {
+              article += delta;
+              send({ type: 'text', delta });
+            }
+          }
+          signal.throwIfAborted();
+          const { title, sections } = splitArticle(article);
+          if (!title || sections.length < 2 || sections.some(section => !section.body.trim())) {
+            throw new Error('文章未形成完整章节，请重新生成。');
+          }
+          const runId = crypto.randomUUID();
+          await env.RUNS.getByName(runId).save({ video, transcript, article });
+          send({ type: 'done', runId, sectionCount: sections.length });
+        } catch (error) {
+          if (!closed) {
+            const message = signal.aborted ? '文章生成超时，请重试。'
+              : error instanceof Error && error.name === 'Error' ? error.message
+                : '文章生成失败，请重试。';
+            send({ type: 'error', message });
+          }
+        } finally {
+          if (!closed) controller.close();
+        }
+      })();
+    },
+    cancel() {
+      closed = true;
+      abort.abort();
+    },
+  });
+  return new Response(body, {
+    headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store, no-transform', 'X-Content-Type-Options': 'nosniff' },
+  });
+}
+
+export default {
+  async fetch(request, env): Promise<Response> {
+    const url = new URL(request.url);
+    const origin = request.headers.get('Origin');
+    if (origin && origin !== url.origin) return errorJson('请求来源无效。', 403);
+    const section = /^\/api\/runs\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\/sections\/([1-9][0-9]?)\/summary$/.exec(url.pathname);
+    if (url.pathname !== '/api/articles' && !section) return errorJson('找不到接口。', 404);
+    if (request.method !== 'POST') return errorJson('请使用 POST 请求。', 405);
+
+    const key = request.headers.get('CF-Connecting-IP') ?? 'local';
+    if (section) {
+      if (!(await env.SUMMARY_LIMIT.limit({ key })).success) return errorJson('总结请求过于频繁，请稍后再试。', 429);
+      try {
+        const result = await env.RUNS.getByName(section[1]).summary(section[2]);
+        if ('error' in result) return errorJson(result.error, result.status);
+        return Response.json(result, { headers: { 'Cache-Control': 'no-store' } });
+      } catch {
+        return errorJson('暂时无法生成本节总结，请稍后重试。', 502);
+      }
+    }
+
+    const body = await readInput(request).catch(() => null);
+    if (!body) return errorJson('请求正文格式无效或过长。', 400);
+    const preview = body.preview === true;
+    const id = preview ? sampleId : typeof body.url === 'string' && videoId(body.url);
+    if (!id) return errorJson('请输入有效的 YouTube 视频链接。', 400);
+    if (body.instructions !== undefined && typeof body.instructions !== 'string') return errorJson('生成要求必须是文字。', 400);
+    const instructions = (body.instructions ?? '').trim();
+    if (instructions.length > 1000) return errorJson('生成要求最多 1000 个字符。', 400);
+    if (!preview && !env.GEMINI_API_KEY) return errorJson('服务尚未配置 Gemini 密钥。你仍可查看内置示例。', 503);
+    if (!(await env.GENERATION_LIMIT.limit({ key })).success) return errorJson('生成请求过于频繁，请稍后再试。', 429);
+    return streamArticle(env, id, instructions, preview);
+  },
+} satisfies ExportedHandler<Env>;

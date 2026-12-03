@@ -1,0 +1,272 @@
+import { marked } from 'marked';
+import DOMPurify from 'dompurify';
+import { sampleUrl, splitArticle, summaryFields, textLines, videoId, type ArticleEvent, type Summary } from '../shared.ts';
+
+function element<T extends HTMLElement = HTMLElement>(id: string): T {
+  return document.getElementById(id) as T;
+}
+
+const form = element<HTMLFormElement>('form');
+const url = element<HTMLInputElement>('video-url');
+const instructions = element<HTMLTextAreaElement>('instructions');
+const submit = element<HTMLButtonElement>('submit');
+const cancel = element<HTMLButtonElement>('cancel');
+const resultCancel = element<HTMLButtonElement>('result-cancel');
+const preview = element<HTMLButtonElement>('preview');
+const status = element('status');
+const error = element('error');
+const resultError = element('result-error');
+const result = element('result');
+const title = element('article-title');
+const intro = element('article-intro');
+const sections = element('sections');
+const toc = element('toc');
+const tocList = element('toc-list');
+const watch = element<HTMLAnchorElement>('watch');
+const source = element('source');
+
+type SectionView = {
+  heading: HTMLElement;
+  link: HTMLAnchorElement;
+  body: HTMLElement;
+  markdown?: string;
+  button: HTMLButtonElement;
+};
+
+const sectionViews: SectionView[] = [];
+let article = '';
+let previousIntro: string | undefined;
+let runId = '';
+let active: AbortController | undefined;
+let revision = 0;
+let frame = 0;
+
+function renderMarkdown(node: HTMLElement, markdown: string) {
+  const html = marked.parse(markdown, { async: false });
+  const contents = DOMPurify.sanitize(html, {
+    ALLOWED_TAGS: ['p', 'em', 'strong', 's', 'ul', 'ol', 'li', 'blockquote', 'code', 'pre', 'h3', 'h4', 'hr', 'br', 'table', 'thead', 'tbody', 'tr', 'th', 'td'],
+    ALLOWED_ATTR: ['start'],
+    ALLOW_DATA_ATTR: false,
+    RETURN_DOM_FRAGMENT: true,
+  });
+  if (contents) node.replaceChildren(contents);
+}
+
+function addSection(id: string): SectionView {
+  const section = document.createElement('section');
+  section.id = `section-${id}`;
+  section.className = 'article-section';
+  const header = document.createElement('div');
+  header.className = 'section-heading';
+  const heading = document.createElement('h3');
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'summary-button';
+  button.textContent = '5W1H';
+  button.setAttribute('aria-expanded', 'false');
+  button.setAttribute('aria-controls', `summary-${id}`);
+  const summary = document.createElement('div');
+  summary.id = `summary-${id}`;
+  summary.className = 'summary';
+  summary.hidden = true;
+  const body = document.createElement('div');
+  body.className = 'article-body';
+  header.append(heading, button);
+  section.append(header, summary, body);
+  sections.append(section);
+  const link = document.createElement('a');
+  link.href = `#${section.id}`;
+  const item = document.createElement('li');
+  item.append(link);
+  tocList.append(item);
+  let loaded = false;
+
+  button.addEventListener('click', async () => {
+    summary.hidden = !summary.hidden;
+    button.setAttribute('aria-expanded', String(!summary.hidden));
+    if (summary.hidden || loaded || !runId) return;
+
+    const current = revision;
+    button.disabled = true;
+    summary.setAttribute('aria-busy', 'true');
+    summary.textContent = '正在生成本节总结…';
+    try {
+      const response = await fetch(`/api/runs/${runId}/sections/${id}/summary`, { method: 'POST' });
+      const data = await response.json() as { summary?: Summary; error?: string };
+      if (!response.ok || !data.summary) throw new Error(data.error || '总结生成失败。');
+      const values = data.summary;
+      if (current !== revision) return;
+      const list = document.createElement('dl');
+      for (const [key, label, translation] of summaryFields) {
+        const term = document.createElement('dt');
+        term.textContent = `${label} · ${translation}`;
+        const description = document.createElement('dd');
+        description.textContent = values[key];
+        const row = document.createElement('div');
+        row.append(term, description);
+        list.append(row);
+      }
+      summary.replaceChildren(list);
+      loaded = true;
+    } catch (failure) {
+      if (current !== revision) return;
+      summary.hidden = true;
+      button.setAttribute('aria-expanded', 'false');
+      const message = document.createElement('p');
+      message.className = 'section-error';
+      message.setAttribute('role', 'alert');
+      message.textContent = failure instanceof Error ? failure.message : '总结生成失败。';
+      section.querySelector('.section-error')?.remove();
+      summary.after(message);
+    } finally {
+      if (current === revision) {
+        button.disabled = false;
+        summary.removeAttribute('aria-busy');
+        if (loaded) section.querySelector('.section-error')?.remove();
+      }
+    }
+  });
+  return { heading, link, button, body };
+}
+
+function paint() {
+  frame = 0;
+  const parsed = splitArticle(article);
+  title.textContent = parsed.title || '正在生成文章';
+  if (previousIntro !== parsed.intro) {
+    renderMarkdown(intro, parsed.intro);
+    previousIntro = parsed.intro;
+  }
+  parsed.sections.forEach((section, index) => {
+    const view = sectionViews[index] ?? (sectionViews[index] = addSection(section.id));
+    view.heading.textContent = section.title;
+    view.link.textContent = section.title;
+    view.button.setAttribute('aria-label', `${section.title}的 5W1H 总结`);
+    view.button.disabled = !runId;
+    if (view.markdown !== section.body) {
+      renderMarkdown(view.body, section.body);
+      view.markdown = section.body;
+    }
+  });
+  toc.hidden = parsed.sections.length === 0;
+}
+
+function setBusy(busy: boolean) {
+  submit.disabled = busy;
+  preview.disabled = busy;
+  cancel.hidden = !busy;
+  resultCancel.hidden = !busy;
+}
+
+async function generate(isPreview: boolean) {
+  if (active) return;
+  if (!isPreview && !videoId(url.value)) {
+    url.setCustomValidity('请输入有效的 YouTube 视频链接。');
+    url.reportValidity();
+    return;
+  }
+
+  const controller = new AbortController();
+  active = controller;
+  revision++;
+  runId = '';
+  article = '';
+  previousIntro = undefined;
+  sectionViews.length = 0;
+  tocList.replaceChildren();
+  intro.replaceChildren();
+  sections.replaceChildren();
+  toc.hidden = true;
+  result.hidden = true;
+  error.hidden = true;
+  resultError.hidden = true;
+  title.textContent = '正在生成文章';
+  status.textContent = '正在连接…';
+  setBusy(true);
+
+  try {
+    const response = await fetch('/api/articles', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(isPreview ? { preview: true } : { url: url.value, instructions: instructions.value }),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const data = await response.json() as { error?: string };
+      throw new Error(data.error || '文章生成失败，请重试。');
+    }
+    if (!response.body) throw new Error('无法读取生成结果。');
+    for await (const line of textLines(response.body)) {
+      if (!line) continue;
+      const event = JSON.parse(line) as ArticleEvent;
+      switch (event.type) {
+        case 'status':
+          status.textContent = event.message + '…';
+          break;
+        case 'source':
+          source.textContent = event.video.source === 'preview' ? '示例预览'
+            : event.video.source === 'sample' ? '内置示例素材'
+              : ['视频字幕', event.video.language].filter(Boolean).join(' · ');
+          watch.href = `https://www.youtube.com/watch?v=${event.video.id}`;
+          watch.title = event.video.title;
+          break;
+        case 'text':
+          if (!article) {
+            result.hidden = false;
+            result.scrollIntoView({ block: 'start', behavior: 'instant' });
+          }
+          article += event.delta;
+          if (!frame) frame = requestAnimationFrame(paint);
+          break;
+        case 'done':
+          runId = event.runId;
+          status.textContent = `${isPreview ? '示例已就绪' : '生成完成'} · ${event.sectionCount} 个章节`;
+          cancelAnimationFrame(frame);
+          paint();
+          return;
+        case 'error':
+          throw new Error(event.message);
+      }
+    }
+    throw new Error('生成连接提前结束，请重试。');
+  } catch (failure) {
+    if (controller.signal.aborted) {
+      status.textContent = article ? '已停止 · 以下为已生成的部分' : '已停止生成';
+      if (article) {
+        resultError.textContent = status.textContent;
+        resultError.hidden = false;
+      }
+    } else {
+      status.textContent = article ? '生成中断 · 以下为已生成的部分' : '';
+      error.textContent = failure instanceof Error ? failure.message : '文章生成失败，请重试。';
+      error.hidden = false;
+      if (article) {
+        resultError.textContent = error.textContent;
+        resultError.hidden = false;
+      }
+    }
+  } finally {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    if (article && !runId) paint();
+    active = undefined;
+    setBusy(false);
+  }
+}
+
+url.addEventListener('input', () => url.setCustomValidity(''));
+instructions.addEventListener('input', () => {
+  element('count').textContent = `${instructions.value.length} / 1000`;
+});
+form.addEventListener('submit', event => {
+  event.preventDefault();
+  void generate(false);
+});
+element('fill-sample').addEventListener('click', () => {
+  url.value = sampleUrl;
+  url.setCustomValidity('');
+  url.focus();
+});
+preview.addEventListener('click', () => void generate(true));
+cancel.addEventListener('click', () => active?.abort());
+resultCancel.addEventListener('click', () => active?.abort());
