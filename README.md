@@ -208,3 +208,15 @@ npm run test:live -- https://your-worker.workers.dev video1.txt video2.txt video
 ```sh
 npm run test:live -- https://your-worker.workers.dev --supadata video1.txt video2.txt video3.txt
 ```
+
+## 日志与抓包
+
+项目诊断文件统一放在根目录的 `log/`。浏览器导出的 HAR、页面快照和手工排查日志也保存到这里。Git 会忽略这个目录。
+
+`npm run dev` 和 `npm run deploy` 将 Wrangler 日志写入 `log/`。`npm run test:live` 同时在终端显示结果并保存一份运行日志。
+
+排查线上请求时，先在项目目录运行以下命令，再在网页上复现问题。命令运行期间收到的 Worker 日志同时显示在终端并写入 `log/`。用浏览器响应里的 `X-Request-ID` 查找对应请求。
+
+```sh
+npm run logs:worker
+```

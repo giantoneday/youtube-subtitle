@@ -5,3 +5,4 @@ public/assets/app.js
 !.dev.vars.example
 .env*
 dist/
+/log/

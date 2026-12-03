@@ -8,11 +8,12 @@
   },
   "scripts": {
     "build": "esbuild src/client/main.ts --bundle --minify --format=esm --outfile=public/assets/app.js",
-    "dev": "wrangler dev",
+    "dev": "node scripts/log-command.mjs dev",
     "check": "tsc --noEmit && tsc --noEmit -p tsconfig.worker.json",
     "test": "node --experimental-strip-types --test test/*.test.ts",
-    "test:live": "node --experimental-strip-types test/live-captions.mjs",
-    "deploy": "wrangler deploy"
+    "test:live": "node scripts/log-command.mjs live",
+    "logs:worker": "node scripts/log-command.mjs tail",
+    "deploy": "node scripts/log-command.mjs deploy"
   },
   "dependencies": {
     "@reclaimprotocol/tls": "0.1.5",
