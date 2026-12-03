@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { marked } from 'marked';
 import { articleDeltas, summarize } from '../src/server/gemini.ts';
 import { parseCaptionExport } from '../src/server/caption-export.ts';
@@ -194,6 +194,80 @@ test('streams default dialogue with subtopics and attributed multi-paragraph tur
   assert.match(parsed.sections[0].body, /### 收入变化\n\n\*\*主持人：\*\* 行业收入有什么变化？/);
   assert.ok(parsed.sections[0].body.includes('**嘉宾\\*：** 收入有所增长。\n\n增速因市场而异。'));
   assert.match(parsed.sections[0].body, /### 定价方式[\s\S]*> 字幕文本/);
+});
+
+const longDialogue = {
+  ...articleInput,
+  instructions: '',
+  transcript: Array.from({ length: 32 }, (_, minute) => `[${minute}:00] 第 ${minute} 分钟的访谈内容`).join('\n'),
+};
+
+function mockDialoguePart(t: TestContext, coverTail: (start: number, attempt: number) => boolean, observed?: string[][]) {
+  const attempts = new Map<number, number>();
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const requestBody = JSON.parse(String(init.body));
+    const input = JSON.parse(requestBody.contents[0].parts[0].text);
+    const lines = input.transcript.split('\n');
+    observed?.push(lines);
+    const start = Number(/^1\. \[(\d+):\d{2}\]/.exec(lines[0])?.[1]);
+    const attempt = (attempts.get(start) ?? 0) + 1;
+    attempts.set(start, attempt);
+    assert.deepEqual(requestBody.generationConfig.responseSchema.required, start === 0 ? ['title', 'sections'] : ['sections']);
+    // The first request completes after later requests in its batch.
+    if (start === 0) await new Promise(resolve => setTimeout(resolve, 10));
+    const result = {
+      ...(start === 0 ? { title: '访谈标题' } : {}), sections: [{
+        heading: `第 ${start} 分钟开始`,
+        turns: [{ topic: '讨论', speaker: '讲述者', body: '分段正文。' }],
+        evidence: coverTail(start, attempt) ? [1, lines.length] : [1],
+      }],
+    };
+    return new Response(sse([{ content: { parts: [{ text: JSON.stringify(result) }] }, finishReason: 'STOP' }]));
+  });
+  return attempts;
+}
+
+test('streams long dialogue in subtitle order and retries a part that omits its tail', async t => {
+  const attempts = mockDialoguePart(t, (start, attempt) => start !== 26 || attempt === 2);
+  const progress: number[] = [];
+  let article = '';
+  for await (const delta of articleDeltas(env, longDialogue, signal, part => progress.push(part.number))) article += delta;
+  assert.deepEqual(progress, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(splitArticle(article).sections.map(section => section.title), [0, 6, 11, 16, 21, 26].map(minute => `第 ${minute} 分钟开始`));
+  assert.equal(article.match(/^# /gm)?.length, 1);
+  assert.match(article, /\[31:00\] 第 31 分钟的访谈内容/);
+  assert.equal(attempts.get(26), 2);
+});
+
+test('does not emit a part with missing tail evidence after retry', async t => {
+  const attempts = mockDialoguePart(t, start => start !== 26);
+  let article = '';
+  await assert.rejects(async () => {
+    for await (const delta of articleDeltas(env, longDialogue, signal)) article += delta;
+  }, /第 6\/6 段未完成.*未引用本段首尾的字幕/);
+  assert.equal(splitArticle(article).sections.length, 5);
+  assert.doesNotMatch(article, /第 26 分钟开始/);
+  assert.equal(attempts.get(26), 2);
+});
+
+test('keeps a brief independent question and its answer in their own part', async t => {
+  const observed: string[][] = [];
+  mockDialoguePart(t, () => true, observed);
+  const transcript = longDialogue.transcript.replace('[27:00]', [
+    '[26:04] >> How has your view changed?',
+    '[26:16] I have changed my mind recently.',
+    '[26:24] >> Will you try this technique',
+    '[26:29] when it becomes available?',
+    '[26:34] No, the record of that technique is poor.',
+    '[26:47] >> How do you stay grounded?',
+    '[27:00]',
+  ].join('\n'));
+  for await (const _ of articleDeltas(env, { ...longDialogue, transcript }, signal)) { /* drain */ }
+  assert.deepEqual(observed.find(lines => lines[0].includes('[26:24]')), [
+    '1. [26:24] >> Will you try this technique',
+    '2. [26:29] when it becomes available?',
+    '3. [26:34] No, the record of that technique is poor.',
+  ]);
 });
 
 test('streams structured bilingual sections with quotes from the submitted captions', async t => {

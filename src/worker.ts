@@ -83,7 +83,10 @@ function streamArticle(env: Env, id: string, instructions: string, preview: bool
               await new Promise(resolve => setTimeout(resolve, 65));
             }
           } else {
-            for await (const delta of articleDeltas(env, { title: video.title, transcript, instructions }, signal)) {
+            const deltas = articleDeltas(env, { title: video.title, transcript, instructions }, signal, ({ number, total }) => {
+              send({ type: 'status', message: `正在整理长视频 · 第 ${number}/${total} 段` });
+            });
+            for await (const delta of deltas) {
               article += delta;
               send({ type: 'text', delta });
             }
