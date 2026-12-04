@@ -1,7 +1,7 @@
 # 字幕文摘
 
 输入带字幕的 YouTube 视频链接，即可边生成边阅读正文、查看目录和进度。已保存的章节可展开查看 5W1H，完整字幕与正文可分别下载。
-
+# 作者: hustzjl(章谨麟)
 ## 项目链接
 
 - **GitHub 仓库** [giantoneday/youtube-subtitle](https://github.com/giantoneday/youtube-subtitle)
