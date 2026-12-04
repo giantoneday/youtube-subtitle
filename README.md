@@ -236,3 +236,9 @@ npm run test:live -- https://your-worker.workers.dev --supadata video1.txt video
 ```sh
 npm run logs:worker
 ```
+
+## 运行截图
+
+![运行截图 1](./运行截图1.png)
+
+![运行截图 2](./运行截图2.png)
